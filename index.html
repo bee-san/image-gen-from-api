@@ -51,6 +51,7 @@
               <div class="model-search">
                 <input id="modelSearch" type="search" placeholder="Search models" aria-label="Search models" autocomplete="off" spellcheck="false">
                 <label class="check"><input id="svgOnly" type="checkbox"> SVG only</label>
+                <label class="check" title="Generate the same prompt with several models and compare them in a grid"><input id="multiPick" type="checkbox"> Pick several</label>
               </div>
               <div id="modelList" class="model-list" role="listbox" aria-label="Image models"></div>
             </div>
@@ -63,18 +64,20 @@
         <form id="composer" class="composer">
           <div id="followUp" class="followup" hidden></div>
           <div id="attachments" class="attachments" hidden></div>
+          <div id="questions" class="questions" hidden></div>
           <div class="composer-box">
             <textarea id="prompt" rows="2" placeholder="Describe the image you want…" aria-label="Prompt"></textarea>
             <div class="composer-actions">
-              <button type="button" id="attach" class="icon-btn" title="Attach a reference image" aria-label="Attach a reference image">
+              <button type="button" id="attach" class="icon-btn" title="Attach a reference file" aria-label="Attach a reference file">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M14.5 9.5l-5 5a3 3 0 01-4.2-4.2l6-6a2 2 0 012.8 2.8l-6 6a1 1 0 01-1.4-1.4l5-5"/></svg>
               </button>
               <span id="composerHint" class="composer-hint"></span>
+              <button type="button" id="askButton" class="btn" title="A quick model asks up to three questions about details your prompt leaves open, like colours, so the image model does not have to guess">Ask me first</button>
               <button type="submit" id="send" class="btn btn-primary">Generate</button>
             </div>
           </div>
-          <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
-          <input id="importInput" type="file" accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp" hidden>
+          <input id="fileInput" type="file" multiple hidden>
+          <input id="importInput" type="file" hidden>
         </form>
       </section>
 
@@ -90,7 +93,8 @@
             <button type="button" class="swatch swatch-dark" data-bg="dark" title="Black background" aria-label="Black background"></button>
           </div>
           <div class="canvas-actions">
-            <button type="button" id="importButton" class="btn" title="Open an SVG (or PNG, JPEG, WebP) from your computer and edit it with prompts">Import SVG</button>
+            <button type="button" id="showGrid" class="btn" hidden>Compare all</button>
+            <button type="button" id="importButton" class="btn" title="Open an SVG or other image from your computer and edit it with prompts">Import SVG</button>
             <button type="button" id="copyCode" class="btn" disabled>Copy code</button>
             <button type="button" id="downloadSvg" class="btn" disabled>Download SVG</button>
             <div class="split">

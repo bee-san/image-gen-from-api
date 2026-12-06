@@ -8,8 +8,10 @@ An SVG-first image studio for [OpenRouter](https://openrouter.ai). Paste your AP
 
 - **Every OpenRouter image model** in one searchable dropdown, loaded live from the Images API. Three top picks lead the list: Recraft V4.1 Vector for SVG, Google's Nano Banana for pictures and edits, and OpenAI's GPT Image for text and detail.
 - **Prefers SVG.** Models marked `SVG` return real vector code, and the app asks for it automatically. Other models return PNG.
-- **Refine by chatting.** Each follow-up can edit the current image (it is sent back to the model as a reference), combine all prompts so far into one, or start fresh. You can also attach your own reference images.
+- **Refine by chatting.** Each follow-up can edit the current image (it is sent back to the model as a reference), combine all prompts so far into one, or start fresh. You can also attach reference files of any type; the model decides what it accepts.
 - **Download** the SVG source, copy it, or export a PNG at 512 to 4096 px. Raster results download as PNG at their original size.
+- **Compare models.** Tick "Pick several" in the dropdown, choose up to six, and the same prompt runs on all of them and shows in a grid.
+- **"Ask me first".** A fast chat model (DeepSeek Flash) asks up to three questions about details the prompt leaves open, such as colours, and adds your answers to the prompt.
 - **Import your own SVG** (button, drag and drop, or paste) and edit it with prompts, the same as a generated one. PNG, JPEG and WebP import too.
 - **Edit the code.** The Code tab shows the SVG source; change it and apply the edit as a new version.
 - Versions and prompts are kept in your browser, so a reload does not lose work.

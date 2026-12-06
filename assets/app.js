@@ -8,6 +8,9 @@ import {
   filterModels,
   buildImageRequest,
   resolveFormat,
+  buildQuestionRequest,
+  parseQuestions,
+  applyAnswers,
   joinPrompts,
   parseImageEntry,
   parseImageResult,
@@ -57,6 +60,11 @@ const state = {
   models: [],
   modelsStatus: 'loading',
   modelId: null,
+  extraIds: [],
+  multi: false,
+  grid: null,
+  questions: null,
+  asking: false,
   options: { format: 'auto', aspect_ratio: '', resolution: '', quality: '', background: '', seed: '' },
   followUp: 'edit',
   bg: 'grid',
@@ -164,6 +172,8 @@ function toast(text) {
 }
 
 const selectedModel = () => state.models.find((m) => m.id === state.modelId) || null;
+/** The primary model plus any extra ones picked for a side-by-side run. */
+const selectedModels = () => [state.modelId, ...state.extraIds].map((id) => state.models.find((m) => m.id === id)).filter(Boolean);
 const currentVersion = () => state.versions.find((v) => v.id === state.currentId) || null;
 const versionById = (id) => state.versions.find((v) => v.id === id) || null;
 
@@ -173,6 +183,8 @@ function loadSettings() {
   try {
     const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
     if (typeof saved.modelId === 'string') state.modelId = saved.modelId;
+    if (Array.isArray(saved.extraIds)) state.extraIds = saved.extraIds.filter((id) => typeof id === 'string').slice(0, 5);
+    state.multi = Boolean(saved.multi) && state.extraIds.length > 0;
     if (saved.options && typeof saved.options === 'object') {
       for (const key of Object.keys(state.options)) {
         if (typeof saved.options[key] === 'string') state.options[key] = saved.options[key];
@@ -196,8 +208,8 @@ function loadSettings() {
 
 function saveSettings() {
   try {
-    const { modelId, options, followUp, bg, pngSize, svgOnly } = state;
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ modelId, options, followUp, bg, pngSize, svgOnly }));
+    const { modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly } = state;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly }));
   } catch {
     /* ignore */
   }
@@ -344,9 +356,16 @@ async function importFile(file) {
   if (state.pending || !file) return;
   try {
     let fields;
-    if (isSvgFile(file)) fields = svgVersionFields(await file.text());
-    else if (/^image\/(png|jpeg|webp)$/.test(file.type)) fields = await rasterVersionFields(await file.arrayBuffer(), file.type);
-    else throw new Error('Import an SVG, PNG, JPEG or WebP file.');
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const type = sniffMediaType(bytes) || file.type;
+    if (type === 'image/svg+xml' || isSvgFile(file)) fields = svgVersionFields(bytesToText(bytes));
+    else {
+      try {
+        fields = await rasterVersionFields(bytes, type || 'application/octet-stream');
+      } catch {
+        throw new Error('this browser cannot display that file. Import an SVG or an image.');
+      }
+    }
     const name = (file.name || 'imported image').replace(/\.[a-z0-9]+$/i, '');
     const version = addVersion({ ...fields, prompt: name, lineage: [], modelId: null, modelName: '', cost: null, ms: 0, source: 'import' });
     state.messages.push({ id: uid(), role: 'note', text: `Imported ${file.name || 'an image'}` }, { id: uid(), role: 'result', versionId: version.id });
@@ -363,7 +382,8 @@ async function importFile(file) {
 }
 
 function selectVersion(id) {
-  if (!versionById(id) || id === state.currentId) return;
+  if (!versionById(id) || (id === state.currentId && !state.grid)) return;
+  state.grid = null;
   state.currentId = id;
   state.codeFor = null;
   saveSession();
@@ -386,6 +406,7 @@ async function loadModels() {
     state.models = sortModels((json.data || []).filter(isListedModel).map(describeModel));
     if (!state.models.length) throw new Error('empty list');
     state.modelsStatus = 'ready';
+    state.extraIds = state.extraIds.filter((id) => id !== state.modelId && state.models.some((m) => m.id === id));
     setModel(pickDefaultModel(state.models, state.modelId).id);
   } catch {
     state.modelsStatus = 'error';
@@ -497,6 +518,8 @@ async function versionReference(version, limits) {
 }
 
 async function blobReference(blob, dims, limits) {
+  // Not something the browser can draw: send it untouched and let the model decide.
+  if (!dims.width || !dims.height) return blobToDataUrl(blob);
   const size = referenceSize(dims.width, dims.height, limits || {});
   const untouched = size.width === dims.width && size.height === dims.height;
   if (untouched && blob.size <= MAX_INLINE_REFERENCE && /^image\/(png|jpeg|webp)$/.test(blob.type)) {
@@ -520,10 +543,6 @@ async function addFiles(files) {
     return;
   }
   for (const file of files) {
-    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
-      toast('Reference images must be PNG, JPEG or WebP.');
-      continue;
-    }
     if (state.attachments.length >= max) {
       toast(`${model.name} takes at most ${max} reference image${max === 1 ? '' : 's'}.`);
       break;
@@ -540,8 +559,9 @@ async function addFiles(files) {
         height: img.naturalHeight,
       });
     } catch {
+      // Any file type is allowed; ones the browser cannot preview go to the model as they are.
       URL.revokeObjectURL(url);
-      toast(`Could not read ${file.name || 'that image'}.`);
+      state.attachments.push({ id: uid(), blob: file, name: file.name || 'file', url: null, width: 0, height: 0 });
     }
   }
   renderComposer();
@@ -550,12 +570,13 @@ async function addFiles(files) {
 function removeAttachment(id) {
   const index = state.attachments.findIndex((a) => a.id === id);
   if (index < 0) return;
-  URL.revokeObjectURL(state.attachments[index].url);
+  if (state.attachments[index].url) URL.revokeObjectURL(state.attachments[index].url);
   state.attachments.splice(index, 1);
   renderComposer();
 }
 
 async function thumbnail(attachment) {
+  if (!attachment.url) throw new Error('no preview');
   const size = fitWithin(attachment.width, attachment.height, 96);
   const img = await loadImage(attachment.url);
   return drawToCanvas(img, size.width, size.height, '#ffffff').toDataURL('image/jpeg', 0.8);
@@ -574,6 +595,7 @@ function composerProblem() {
   const model = selectedModel();
   if (state.modelsStatus === 'loading') return 'Loading models…';
   if (!model) return 'Models could not be loaded.';
+  if (state.extraIds.length) return '';
   const needed = model.refs?.min || 0;
   const have = state.attachments.length + (effectiveMode(model) === 'edit' ? 1 : 0);
   if (needed > have) {
@@ -608,8 +630,9 @@ async function submitPrompt() {
       /* the request still goes out; only the chat preview is missing */
     }
   }
-  const job = { text, mode, baseId: mode === 'fresh' ? null : state.currentId, attachments, modelId: state.modelId };
+  const job = { text, mode, baseId: mode === 'fresh' ? null : state.currentId, attachments, modelIds: selectedModels().map((m) => m.id) };
   state.attachments = [];
+  state.questions = null;
   input.value = '';
   autoGrow(input);
   state.messages.push({
@@ -622,62 +645,209 @@ async function submitPrompt() {
   await runJob(job);
 }
 
-async function runJob(job) {
-  const model = state.models.find((m) => m.id === job.modelId) || selectedModel();
+/** One model's share of a job: build the request, call the API, store the version. */
+async function runOne(job, model, batch) {
   const base = job.baseId ? versionById(job.baseId) : null;
-  const mode = base ? job.mode : 'fresh';
+  let mode = base ? job.mode : 'fresh';
+  if (mode === 'edit' && !(model.refs?.max > 0)) mode = 'combine';
   const lineage = mode === 'fresh' ? [job.text] : [...(base.lineage || [base.prompt]), job.text];
   const prompt = mode === 'combine' ? joinPrompts(lineage) : job.text;
-  const controller = new AbortController();
-  const startedAt = Date.now();
-  state.pending = { controller, startedAt, modelName: model.name, partialUrl: null };
+  const started = Date.now();
+  const references = [];
+  if (mode === 'edit') references.push(await versionReference(base, model.refs));
+  for (const attachment of job.attachments) references.push(await blobReference(attachment.blob, attachment, model.refs));
+  if ((model.refs?.min || 0) > references.length) throw new Error('This model needs a reference image. Attach one, or edit an existing image.');
+  const body = buildImageRequest({ model, prompt, options: state.options, references, stream: true });
+  const onPartial = batch.id ? () => {} : showPartial;
+  const { entry, usage } = await requestImage(body, batch.controller.signal, onPartial);
+  if (!entry) throw new Error('The model finished without returning an image.');
+  if (!entry.bytes) throw new Error(`The image came back as a link instead of inline data: ${entry.url}`);
+  const fields =
+    entry.mediaType === 'image/svg+xml'
+      ? svgVersionFields(bytesToText(entry.bytes))
+      : await rasterVersionFields(entry.bytes, entry.mediaType);
+  const version = addVersion({
+    ...fields,
+    prompt,
+    lineage,
+    modelId: model.id,
+    modelName: model.name,
+    batchId: batch.id,
+    cost: typeof usage?.cost === 'number' ? usage.cost : null,
+    ms: Date.now() - started,
+    source: 'model',
+  });
+  state.messages.push({ id: uid(), role: 'result', versionId: version.id });
+}
+
+/** Run a prompt on every chosen model at once. Several models share a batch and show as a grid. */
+async function runJob(job) {
+  let models = job.modelIds.map((id) => state.models.find((m) => m.id === id)).filter(Boolean);
+  if (!models.length) models = [selectedModel()];
+  const batch = { id: models.length > 1 ? uid() : null, controller: new AbortController() };
+  state.pending = {
+    controller: batch.controller,
+    startedAt: Date.now(),
+    batchId: batch.id,
+    models,
+    done: new Set(),
+    modelName: models.length > 1 ? `${models.length} models` : models[0].name,
+    partialUrl: null,
+  };
+  state.grid = batch.id;
   state.view = 'preview';
   renderAll();
   scrollMessagesToEnd();
   const ticker = setInterval(tick, 250);
 
-  try {
-    const references = [];
-    if (mode === 'edit') references.push(await versionReference(base, model.refs));
-    for (const attachment of job.attachments) references.push(await blobReference(attachment.blob, attachment, model.refs));
-    const body = buildImageRequest({ model, prompt, options: state.options, references, stream: true });
-    const { entry, usage } = await requestImage(body, controller.signal, (b64) => showPartial(b64));
-    if (!entry) throw new Error('The model finished without returning an image.');
-    if (!entry.bytes) {
-      throw new Error(`The image came back as a link instead of inline data: ${entry.url}`);
-    }
-    const fields =
-      entry.mediaType === 'image/svg+xml'
-        ? svgVersionFields(bytesToText(entry.bytes))
-        : await rasterVersionFields(entry.bytes, entry.mediaType);
-    const version = addVersion({
-      ...fields,
-      prompt,
-      lineage,
-      modelId: model.id,
-      modelName: model.name,
-      cost: typeof usage?.cost === 'number' ? usage.cost : null,
-      ms: Date.now() - startedAt,
-      source: 'model',
-    });
-    state.messages.push({ id: uid(), role: 'result', versionId: version.id });
-    for (const attachment of job.attachments) URL.revokeObjectURL(attachment.url);
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      state.messages.push({ id: uid(), role: 'note', text: 'Cancelled.' });
-    } else {
-      const info = error instanceof ApiError ? error.info : { title: 'Something went wrong', message: error.message, hint: '' };
-      state.messages.push({ id: uid(), role: 'error', ...info, text: job.text, job });
-    }
-  } finally {
-    clearInterval(ticker);
-    if (state.pending?.partialUrl) URL.revokeObjectURL(state.pending.partialUrl);
-    state.pending = null;
-    saveSession();
-    renderAll();
-    scrollMessagesToEnd();
-    refreshKeyInfo();
+  const failures = [];
+  await Promise.all(
+    models.map(async (model) => {
+      try {
+        await runOne(job, model, batch);
+      } catch (error) {
+        failures.push({ model, error });
+      }
+      state.pending.done.add(model.id);
+      if (batch.id) {
+        renderAll();
+        scrollMessagesToEnd();
+      }
+    }),
+  );
+
+  if (failures.some((f) => f.error.name === 'AbortError')) {
+    state.messages.push({ id: uid(), role: 'note', text: 'Cancelled.' });
   }
+  for (const { model, error } of failures) {
+    if (error.name === 'AbortError') continue;
+    const info = error instanceof ApiError ? error.info : { title: 'Something went wrong', message: error.message, hint: '' };
+    const title = batch.id ? `${model.name}: ${info.title}` : info.title;
+    state.messages.push({ id: uid(), role: 'error', ...info, title, text: job.text, job: { ...job, modelIds: [model.id] } });
+  }
+  if (!failures.length) for (const attachment of job.attachments) if (attachment.url) URL.revokeObjectURL(attachment.url);
+  if (batch.id) {
+    const made = state.versions.filter((v) => v.batchId === batch.id);
+    if (made.length < 2) state.grid = null;
+    if (made.length) state.currentId = made[0].id;
+  }
+  clearInterval(ticker);
+  if (state.pending?.partialUrl) URL.revokeObjectURL(state.pending.partialUrl);
+  state.pending = null;
+  saveSession();
+  renderAll();
+  scrollMessagesToEnd();
+  refreshKeyInfo();
+}
+
+/* ---------- clarifying questions ---------- */
+
+async function askQuestions() {
+  if (state.asking || state.pending) return;
+  const text = $('prompt').value.trim();
+  if (!text) {
+    toast('Write a prompt first, then I can ask about what it leaves open.');
+    $('prompt').focus();
+    return;
+  }
+  if (!state.apiKey) {
+    openKeyDialog('Add your OpenRouter key first.');
+    return;
+  }
+  state.asking = true;
+  state.questions = null;
+  renderComposer();
+  try {
+    const res = await fetch(`${API_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${state.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildQuestionRequest(text, { editing: effectiveMode() !== 'fresh' })),
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || json?.error) {
+      const info = describeApiError(res.ok ? 500 : res.status, json);
+      throw new Error(`${info.title}${info.message ? `: ${info.message}` : ''}`);
+    }
+    const items = parseQuestions(json?.choices?.[0]?.message?.content);
+    if (!items.length) toast('Your prompt is already specific. Nothing to ask.');
+    else state.questions = { prompt: text, items: items.map((item) => ({ ...item, answer: '' })) };
+  } catch (error) {
+    toast(`Could not get questions. ${error.message}`);
+  } finally {
+    state.asking = false;
+    renderComposer();
+  }
+}
+
+function useAnswers() {
+  if (!state.questions) return;
+  const input = $('prompt');
+  input.value = applyAnswers(input.value.trim() || state.questions.prompt, state.questions.items);
+  state.questions = null;
+  autoGrow(input);
+  renderComposer();
+  input.focus();
+}
+
+function renderQuestions() {
+  const box = $('questions');
+  box.hidden = !state.questions;
+  if (!state.questions) {
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren(
+    h('p', { class: 'label' }, 'A few details, so the model does not guess'),
+    ...state.questions.items.map((item) =>
+      h(
+        'div',
+        { class: 'question' },
+        h('p', { class: 'question-text' }, item.question),
+        h(
+          'div',
+          { class: 'question-options' },
+          item.options.map((option) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'chip',
+                'aria-pressed': String(item.answer === option),
+                onclick: () => {
+                  item.answer = item.answer === option ? '' : option;
+                  renderQuestions();
+                },
+              },
+              option,
+            ),
+          ),
+          h('input', {
+            type: 'text',
+            class: 'question-own',
+            placeholder: 'Or type your own',
+            'aria-label': `${item.question} Your own answer`,
+            value: item.options.includes(item.answer) ? '' : item.answer,
+            oninput: (event) => {
+              item.answer = event.target.value;
+              for (const chip of event.target.parentElement.querySelectorAll('.chip')) chip.setAttribute('aria-pressed', 'false');
+            },
+            onkeydown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                useAnswers();
+              }
+            },
+          }),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { class: 'question-actions' },
+      h('button', { type: 'button', class: 'btn btn-quiet', onclick: () => { state.questions = null; renderComposer(); } }, 'Skip'),
+      h('button', { type: 'button', class: 'btn btn-primary', onclick: useAnswers }, 'Add to prompt'),
+    ),
+  );
 }
 
 function showPartial(b64) {
@@ -814,6 +984,13 @@ function renderModelButton() {
     $('modelButtonBadges').replaceChildren();
     return;
   }
+  const several = selectedModels();
+  if (several.length > 1) {
+    $('modelButtonName').textContent = `${several.length} models, side by side`;
+    $('modelButtonMeta').textContent = several.map((m) => m.name).join(', ');
+    $('modelButtonBadges').replaceChildren();
+    return;
+  }
   $('modelButtonName').textContent = model ? model.name : 'Loading models…';
   $('modelButtonMeta').textContent = model ? `${model.vendor} · ${model.id}` : '';
   $('modelButtonBadges').replaceChildren(...(model ? modelBadges(model) : []));
@@ -857,12 +1034,9 @@ function renderModelList() {
           class: `model-option${index === state.activeOption ? ' is-active' : ''}${row.why ? ' is-pick' : ''}`,
           role: 'option',
           id: `model-option-${index}`,
-          'aria-selected': String(model.id === state.modelId),
+          'aria-selected': String(model.id === state.modelId || state.extraIds.includes(model.id)),
           title: model.description.slice(0, 300),
-          onclick: () => {
-            setModel(model.id);
-            closeModelPanel();
-          },
+          onclick: () => chooseModel(model.id),
         },
         h('span', { class: 'model-option-text' }, h('span', { class: 'model-option-name' }, model.name), h('span', { class: 'model-option-id' }, row.why || model.id)),
         h('span', { class: 'badges' }, modelBadges(model, { star: !row.why })),
@@ -882,6 +1056,7 @@ function openModelPanel() {
   $('modelButton').setAttribute('aria-expanded', 'true');
   $('modelSearch').value = '';
   $('svgOnly').checked = state.svgOnly;
+  $('multiPick').checked = state.multi;
   state.activeOption = Math.max(0, visibleModels().findIndex((row) => row.model.id === state.modelId));
   renderModelList();
   $('modelSearch').focus();
@@ -894,8 +1069,31 @@ function closeModelPanel() {
   $('modelButton').setAttribute('aria-expanded', 'false');
 }
 
+/** A click in the dropdown: pick one model, or add and remove models when picking several. */
+function chooseModel(id) {
+  if (!state.multi) {
+    setModel(id);
+    closeModelPanel();
+    return;
+  }
+  const chosen = [state.modelId, ...state.extraIds];
+  if (chosen.includes(id)) {
+    if (chosen.length === 1) return;
+    const rest = chosen.filter((other) => other !== id);
+    state.extraIds = rest.slice(1);
+    setModel(rest[0]);
+  } else if (chosen.length >= 6) {
+    toast('Six models at once is the limit.');
+  } else {
+    state.extraIds.push(id);
+    setModel(state.modelId);
+  }
+  renderModelList();
+}
+
 function setModel(id) {
   state.modelId = id;
+  state.extraIds = state.extraIds.filter((other) => other !== id);
   const model = selectedModel();
   if (model) {
     // Drop option values the new model does not offer.
@@ -904,7 +1102,7 @@ function setModel(id) {
       if (!model.params[key].includes(state.options[key])) state.options[key] = '';
     }
     const max = model.refs?.max ?? 0;
-    for (const extra of state.attachments.splice(max)) URL.revokeObjectURL(extra.url);
+    for (const extra of state.attachments.splice(max)) if (extra.url) URL.revokeObjectURL(extra.url);
   }
   saveSettings();
   renderModelButton();
@@ -1087,7 +1285,7 @@ function renderComposer() {
       h(
         'div',
         { class: 'attachment' },
-        h('img', { src: attachment.url, alt: attachment.name }),
+        attachment.url ? h('img', { src: attachment.url, alt: attachment.name }) : h('span', { class: 'attachment-file', title: attachment.name }, (attachment.name.split('.').pop() || 'file').slice(0, 4)),
         h('button', { type: 'button', class: 'attachment-remove', 'aria-label': `Remove ${attachment.name}`, onclick: () => removeAttachment(attachment.id) }, '×'),
       ),
     ),
@@ -1105,8 +1303,11 @@ function renderComposer() {
     hint.textContent = problem;
     hint.dataset.tone = model ? 'error' : '';
   } else {
-    hint.textContent = 'Enter to send · Shift+Enter for a new line';
+    hint.textContent = '';
   }
+  renderQuestions();
+  $('askButton').disabled = state.asking || Boolean(state.pending);
+  $('askButton').textContent = state.asking ? 'Thinking…' : 'Ask me first';
   $('send').disabled = Boolean(state.pending) || !model;
   $('send').textContent = state.pending ? 'Generating…' : version && mode !== 'fresh' ? 'Refine' : 'Generate';
 }
@@ -1166,8 +1367,26 @@ function renderStage() {
   stage.dataset.bg = state.bg;
   stage.classList.toggle('is-busy', Boolean(state.pending));
   const children = [];
+  const tiles = state.grid ? state.versions.filter((v) => v.batchId === state.grid) : [];
+  const waiting = state.pending?.batchId && state.pending.batchId === state.grid ? state.pending.models.filter((m) => !state.pending.done.has(m.id)) : [];
   const src = state.pending?.partialUrl || version?.url;
-  if (src) {
+  if (tiles.length + waiting.length > 1) {
+    children.push(
+      h(
+        'div',
+        { class: 'grid' },
+        tiles.map((item) =>
+          h(
+            'button',
+            { type: 'button', class: 'tile', title: 'Open this one', onclick: () => selectVersion(item.id) },
+            h('img', { src: item.url, alt: `${item.modelName}: ${item.prompt}` }),
+            h('span', { class: 'tile-caption' }, h('strong', {}, item.modelName), ` · ${formatLabel(item.mediaType)}${typeof item.cost === 'number' ? ` · ${formatCost(item.cost)}` : ''}`),
+          ),
+        ),
+        waiting.map((model) => h('div', { class: 'tile is-waiting' }, h('span', { class: 'pulse', 'aria-hidden': 'true' }), h('span', { class: 'tile-caption' }, h('strong', {}, model.name)))),
+      ),
+    );
+  } else if (src) {
     children.push(h('div', { class: 'stage-inner' }, h('img', { class: 'art', src, alt: version?.prompt || 'Preview of the image being generated' })));
   } else if (!state.pending) {
     children.push(emptyStage());
@@ -1284,6 +1503,8 @@ function renderCanvasBar() {
   $('copyCode').title = noCode;
   $('downloadSvg').title = noCode;
   $('pngSize').title = version && !isSvg ? 'Raster images download at their original size.' : '';
+  const inBatch = version?.batchId && state.versions.filter((v) => v.batchId === version.batchId).length > 1;
+  $('showGrid').hidden = !inBatch || Boolean(state.grid) || showCode;
   $('newSession').hidden = !state.messages.length && !state.versions.length;
 }
 
@@ -1341,8 +1562,8 @@ function newSession() {
   if (state.pending) return;
   if (state.versions.length && !confirm('Start a new session? This clears the prompts and images stored in this browser.')) return;
   for (const version of state.versions) URL.revokeObjectURL(version.url);
-  for (const attachment of state.attachments) URL.revokeObjectURL(attachment.url);
-  Object.assign(state, { messages: [], versions: [], attachments: [], currentId: null, seq: 0, codeFor: null, view: 'preview' });
+  for (const attachment of state.attachments) if (attachment.url) URL.revokeObjectURL(attachment.url);
+  Object.assign(state, { messages: [], versions: [], attachments: [], currentId: null, seq: 0, codeFor: null, view: 'preview', grid: null, questions: null });
   saveSession();
   renderAll();
   $('prompt').focus();
@@ -1377,6 +1598,19 @@ function bindEvents() {
     saveSettings();
     renderModelList();
   });
+  $('multiPick').addEventListener('change', (event) => {
+    state.multi = event.target.checked;
+    if (!state.multi) state.extraIds = [];
+    setModel(state.modelId);
+    renderModelList();
+    if (state.multi) toast('Click each model you want. The same prompt runs on all of them.');
+  });
+  $('askButton').addEventListener('click', askQuestions);
+  $('showGrid').addEventListener('click', () => {
+    state.grid = currentVersion()?.batchId || null;
+    state.view = 'preview';
+    renderAll();
+  });
   $('modelSearch').addEventListener('keydown', (event) => {
     const models = visibleModels();
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -1390,9 +1624,8 @@ function bindEvents() {
       event.preventDefault();
       const model = models[state.activeOption]?.model;
       if (model) {
-        setModel(model.id);
-        closeModelPanel();
-        $('modelButton').focus();
+        chooseModel(model.id);
+        if (!state.multi) $('modelButton').focus();
       }
     }
   });
@@ -1419,7 +1652,7 @@ function bindEvents() {
   });
   prompt.addEventListener('input', () => autoGrow(prompt));
   prompt.addEventListener('paste', (event) => {
-    const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    const files = [...(event.clipboardData?.files || [])];
     const svg = files.find(isSvgFile);
     if (svg) {
       event.preventDefault();
@@ -1444,7 +1677,7 @@ function bindEvents() {
     event.preventDefault();
     const svg = files.find(isSvgFile);
     if (svg) importFile(svg);
-    else if (event.target.closest?.('#chat')) addFiles(files.filter((f) => f.type.startsWith('image/')));
+    else if (event.target.closest?.('#chat')) addFiles(files);
     else importFile(files[0]);
   });
   $('attach').addEventListener('click', () => $('fileInput').click());

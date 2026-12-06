@@ -141,6 +141,64 @@ export function joinPrompts(parts) {
     .join(' ');
 }
 
+/* ---------- clarifying questions ---------- */
+
+// A fast, cheap chat model writes the questions; the second id is a fallback.
+export const QUESTION_MODELS = ['~deepseek/deepseek-flash-latest', 'deepseek/deepseek-v4.1-flash'];
+export const MAX_QUESTIONS = 3;
+
+/** Body for POST /chat/completions that asks for a few clarifying questions. */
+export function buildQuestionRequest(prompt, { editing = false } = {}) {
+  const system = [
+    'You help someone write a prompt for an AI image generator.',
+    editing
+      ? 'They are describing a change to an image they already have. Ask only about details of that change.'
+      : 'Read their prompt and find the important visual details it leaves open, such as colours, art style, background, composition, mood, or exact text to show.',
+    `Ask at most ${MAX_QUESTIONS} short questions, the ones that matter most. Never ask about something the prompt already states. If the prompt is already specific, ask fewer, or none.`,
+    'Give each question a one or two word label and 2 to 4 short suggested answers.',
+    'Reply with JSON only, in this shape: {"questions":[{"label":"Colours","question":"What colour palette?","options":["Warm oranges","Cool blues","Black and white"]}]}',
+  ].join(' ');
+  return {
+    models: QUESTION_MODELS,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: prompt },
+    ],
+    response_format: { type: 'json_object' },
+    reasoning: { effort: 'none' },
+    temperature: 0.4,
+    max_tokens: 600,
+  };
+}
+
+/** Read the model's reply into at most MAX_QUESTIONS clean questions. Throws when it is not JSON. */
+export function parseQuestions(content) {
+  const text = String(content ?? '');
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('The question model did not reply with JSON.');
+  const json = JSON.parse(text.slice(start, end + 1));
+  const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  const questions = [];
+  for (const item of Array.isArray(json.questions) ? json.questions : []) {
+    const question = clean(item?.question, 160);
+    if (!question) continue;
+    const options = (Array.isArray(item.options) ? item.options : []).map((o) => clean(o, 60)).filter(Boolean).slice(0, 4);
+    questions.push({ label: clean(item.label, 30).replace(/[:.]+$/, '') || 'Detail', question, options });
+    if (questions.length === MAX_QUESTIONS) break;
+  }
+  return questions;
+}
+
+/** Fold the answers into the prompt as plain extra sentences. */
+export function applyAnswers(prompt, answered) {
+  const extras = answered
+    .map((item) => ({ label: item.label, answer: String(item.answer || '').trim() }))
+    .filter((item) => item.answer)
+    .map((item) => `${item.label}: ${item.answer}`);
+  return joinPrompts([prompt, ...extras]);
+}
+
 /* ---------- responses ---------- */
 
 export function b64ToBytes(b64) {

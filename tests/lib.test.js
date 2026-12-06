@@ -294,3 +294,41 @@ test('isListedModel leaves out Anthropic entries', () => {
   assert.equal(lib.isListedModel({ id: 'google/gemini-3-pro-image' }), true);
   assert.equal(lib.isListedModel({}), false);
 });
+
+test('buildQuestionRequest asks DeepSeek Flash for a few questions as JSON', () => {
+  const body = lib.buildQuestionRequest('a fox logo');
+  assert.match(body.models[0], /deepseek.*flash/);
+  assert.equal(body.messages[1].content, 'a fox logo');
+  assert.match(body.messages[0].content, /at most 3/);
+  assert.deepEqual(body.response_format, { type: 'json_object' });
+  assert.match(lib.buildQuestionRequest('bluer', { editing: true }).messages[0].content, /already have/);
+});
+
+test('parseQuestions caps and cleans the reply', () => {
+  const reply = '```json\n' + JSON.stringify({
+    questions: [
+      { label: 'Colours:', question: ' What   palette? ', options: ['Warm', 'Cool', '', 'Mono', 'Neon', 'Extra'] },
+      { question: 'Which style?' },
+      { label: 'Empty', question: '' },
+      { label: 'Background', question: 'Background?', options: 'none' },
+      { label: 'Fourth', question: 'Too many?' },
+    ],
+  }) + '\n```';
+  const questions = lib.parseQuestions(reply);
+  assert.equal(questions.length, 3);
+  assert.deepEqual(questions[0], { label: 'Colours', question: 'What palette?', options: ['Warm', 'Cool', 'Mono', 'Neon'] });
+  assert.deepEqual(questions[1], { label: 'Detail', question: 'Which style?', options: [] });
+  assert.equal(questions[2].label, 'Background');
+  assert.deepEqual(lib.parseQuestions('{"questions":[]}'), []);
+  assert.throws(() => lib.parseQuestions('Sorry, no.'));
+});
+
+test('applyAnswers appends only answered questions', () => {
+  const out = lib.applyAnswers('A fox logo', [
+    { label: 'Colours', answer: 'Warm oranges' },
+    { label: 'Style', answer: '  ' },
+    { label: 'Background', answer: 'Transparent' },
+  ]);
+  assert.equal(out, 'A fox logo. Colours: Warm oranges. Background: Transparent');
+  assert.equal(lib.applyAnswers('A fox logo', []), 'A fox logo');
+});
