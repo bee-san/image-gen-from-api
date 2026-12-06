@@ -1,20 +1,25 @@
+/* Hatsune Miku palette: teal twin-tails, pink accents, soft grey. */
 :root {
   color-scheme: light dark;
-  --paper: #eef0f4;
-  --surface: #f7f8fa;
+  --paper: #ecf6f5;
+  --surface: #f6fbfa;
   --raised: #ffffff;
-  --ink: #2a323d;
-  --ink-2: #4b5563;
-  --muted: #687385;
-  --line: #dfe3e9;
-  --line-strong: #c6ccd6;
-  --accent: #4a5bcf;
-  --accent-ink: #ffffff;
-  --fill: #e2e6fa;
-  --fill-ink: #2c3a9c;
+  --ink: #2b3a3f;
+  --ink-2: #47595e;
+  --muted: #61757a;
+  --line: #d5e7e5;
+  --line-strong: #b3d1ce;
+  --accent: #39c5bb;
+  --accent-ink: #08302d;
+  --accent-text: #0b7d76;
+  --fill: #d3f3ef;
+  --fill-ink: #0a5d58;
+  --pop: #e12885;
+  --pop-soft: #fde4f0;
+  --pop-ink: #a8145f;
   --danger: #b0413a;
   --danger-soft: #fbeceb;
-  --shadow: 0 10px 30px -14px rgb(30 40 70 / 0.3);
+  --shadow: 0 10px 30px -14px rgb(20 70 70 / 0.35);
   --radius: 8px;
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
@@ -22,18 +27,22 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #181b22;
-    --surface: #1e222b;
-    --raised: #262b36;
-    --ink: #dde2ea;
-    --ink-2: #b6bdc9;
-    --muted: #8a93a3;
-    --line: #2f3542;
-    --line-strong: #414958;
-    --accent: #93a2ff;
-    --accent-ink: #141a3a;
-    --fill: #2f3764;
-    --fill-ink: #d8ddff;
+    --paper: #22282b;
+    --surface: #293033;
+    --raised: #31393d;
+    --ink: #e2eeed;
+    --ink-2: #b8c9c8;
+    --muted: #8da2a1;
+    --line: #3a4448;
+    --line-strong: #4e5b60;
+    --accent: #39c5bb;
+    --accent-ink: #08302d;
+    --accent-text: #62ddd3;
+    --fill: #1e4c49;
+    --fill-ink: #bdf4ee;
+    --pop: #ff70b3;
+    --pop-soft: #4b2439;
+    --pop-ink: #ffb6d7;
     --danger: #f2a09a;
     --danger-soft: #3a2224;
     --shadow: 0 10px 30px -14px rgb(0 0 0 / 0.7);
@@ -94,7 +103,7 @@ p {
 
 a,
 .link {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -205,14 +214,14 @@ a,
 }
 
 .badge-svg {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--accent-text);
+  color: var(--accent-text);
 }
 
 .badge-top {
-  border-color: var(--fill);
-  background: var(--fill);
-  color: var(--fill-ink);
+  border-color: var(--pop-soft);
+  background: var(--pop-soft);
+  color: var(--pop-ink);
 }
 
 /* ---------- frame ---------- */
@@ -258,7 +267,7 @@ a,
 }
 
 .mark-dot {
-  fill: var(--accent-ink);
+  fill: var(--pop);
 }
 
 .brand-name {
@@ -297,7 +306,7 @@ a,
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #2f9e5b;
+  background: var(--accent);
 }
 
 .keychip[data-state="missing"] {
@@ -394,6 +403,7 @@ a,
   left: 0;
   z-index: 30;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   max-height: min(64dvh, 520px);
   border: 1px solid var(--line-strong);
@@ -405,14 +415,15 @@ a,
 
 .model-search {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 12px;
   padding: 8px;
   border-bottom: 1px solid var(--line);
 }
 
 .model-search input[type="search"] {
-  flex: 1;
+  flex: 1 1 100%;
   min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--line-strong);
@@ -451,7 +462,7 @@ a,
 }
 
 .model-option[aria-selected="true"] {
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--pop);
 }
 
 .model-option.is-pick .model-option-id {
@@ -653,7 +664,7 @@ a,
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--pop);
   animation: pulse 1.1s ease-in-out infinite;
 }
 
@@ -1048,8 +1059,8 @@ button.tile:hover {
   left: 0;
   top: 0;
   height: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 18px 2px var(--accent);
+  background: var(--pop);
+  box-shadow: 0 0 18px 2px var(--pop);
   animation: scan 2.4s ease-in-out infinite alternate;
 }
 
@@ -1118,7 +1129,7 @@ button.tile:hover {
   flex: none;
   width: 20px;
   font: 600 12px/1.4 var(--mono);
-  color: var(--accent);
+  color: var(--pop);
 }
 
 .import-line {
