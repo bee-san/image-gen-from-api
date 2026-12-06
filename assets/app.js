@@ -337,6 +337,31 @@ async function rasterVersionFields(bytes, mediaType) {
   }
 }
 
+const isSvgFile = (file) => file.type === 'image/svg+xml' || /\.svg$/i.test(file.name || '');
+
+/** Open a file from disk as a new version, ready to be edited with the next prompt. */
+async function importFile(file) {
+  if (state.pending || !file) return;
+  try {
+    let fields;
+    if (isSvgFile(file)) fields = svgVersionFields(await file.text());
+    else if (/^image\/(png|jpeg|webp)$/.test(file.type)) fields = await rasterVersionFields(await file.arrayBuffer(), file.type);
+    else throw new Error('Import an SVG, PNG, JPEG or WebP file.');
+    const name = (file.name || 'imported image').replace(/\.[a-z0-9]+$/i, '');
+    const version = addVersion({ ...fields, prompt: name, lineage: [], modelId: null, modelName: '', cost: null, ms: 0, source: 'import' });
+    state.messages.push({ id: uid(), role: 'note', text: `Imported ${file.name || 'an image'}` }, { id: uid(), role: 'result', versionId: version.id });
+    state.followUp = 'edit';
+    state.view = 'preview';
+    saveSettings();
+    saveSession();
+    renderAll();
+    scrollMessagesToEnd();
+    $('prompt').focus();
+  } catch (error) {
+    toast(`Could not import: ${error.message}`);
+  }
+}
+
 function selectVersion(id) {
   if (!versionById(id) || id === state.currentId) return;
   state.currentId = id;
@@ -943,6 +968,7 @@ function renderOptions() {
 function versionMeta(version) {
   const parts = [formatLabel(version.mediaType), `${Math.round(version.width)} × ${Math.round(version.height)}`];
   if (version.source === 'manual') parts.push('edited by hand');
+  else if (version.source === 'import') parts.push('imported');
   else parts.push(version.modelName);
   if (version.ms) parts.push(formatDuration(version.ms));
   if (typeof version.cost === 'number') parts.push(formatCost(version.cost));
@@ -1021,6 +1047,7 @@ function renderComposer() {
   followUp.hidden = !version;
   if (version) {
     const canEdit = model?.refs?.max > 0;
+    const blind = !canEdit && version.source === 'import';
     const hints = {
       edit: `Sends version ${version.n} to the model as a reference, with your prompt as the instruction.`,
       combine: 'Generates again from every prompt in this thread joined into one.',
@@ -1049,7 +1076,7 @@ function renderComposer() {
           ),
         ),
       ),
-      h('p', { class: 'followup-hint' }, hints[mode]),
+      h('p', { class: 'followup-hint', dataset: { tone: blind ? 'error' : '' } }, blind ? `${model?.name || 'This model'} cannot see your imported image. Pick a model marked Edits to change it with a prompt.` : hints[mode]),
     );
   }
 
@@ -1108,6 +1135,7 @@ function emptyStage() {
         h('li', {}, h('span', { class: 'step-n', 'aria-hidden': 'true' }, n), action ? h('button', { type: 'button', class: 'link', onclick: action }, text) : h('span', {}, text)),
       ),
     ),
+    h('p', { class: 'import-line' }, 'Already have one? ', h('button', { type: 'button', class: 'link', onclick: () => $('importInput').click() }, 'Import an SVG'), ' and edit it with prompts.'),
     h('p', { class: 'label' }, 'Try one'),
     h(
       'div',
@@ -1392,26 +1420,37 @@ function bindEvents() {
   prompt.addEventListener('input', () => autoGrow(prompt));
   prompt.addEventListener('paste', (event) => {
     const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
-    if (files.length) {
+    const svg = files.find(isSvgFile);
+    if (svg) {
+      event.preventDefault();
+      importFile(svg);
+    } else if (files.length) {
       event.preventDefault();
       addFiles(files);
     }
+  });
+  $('importButton').addEventListener('click', () => $('importInput').click());
+  $('importInput').addEventListener('change', (event) => {
+    importFile(event.target.files[0]);
+    event.target.value = '';
+  });
+  // Dropping a file on the image side imports it; an SVG dropped anywhere is imported too.
+  document.addEventListener('dragover', (event) => {
+    if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault();
+  });
+  document.addEventListener('drop', (event) => {
+    const files = [...(event.dataTransfer?.files || [])];
+    if (!files.length) return;
+    event.preventDefault();
+    const svg = files.find(isSvgFile);
+    if (svg) importFile(svg);
+    else if (event.target.closest?.('#chat')) addFiles(files.filter((f) => f.type.startsWith('image/')));
+    else importFile(files[0]);
   });
   $('attach').addEventListener('click', () => $('fileInput').click());
   $('fileInput').addEventListener('change', (event) => {
     addFiles([...event.target.files]);
     event.target.value = '';
-  });
-  const chat = $('chat');
-  chat.addEventListener('dragover', (event) => {
-    if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault();
-  });
-  chat.addEventListener('drop', (event) => {
-    const files = [...(event.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
-    if (files.length) {
-      event.preventDefault();
-      addFiles(files);
-    }
   });
 
   $('tabPreview').addEventListener('click', () => {

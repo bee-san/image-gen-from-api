@@ -10,6 +10,7 @@ An SVG-first image studio for [OpenRouter](https://openrouter.ai). Paste your AP
 - **Prefers SVG.** Models marked `SVG` return real vector code, and the app asks for it automatically. Other models return PNG.
 - **Refine by chatting.** Each follow-up can edit the current image (it is sent back to the model as a reference), combine all prompts so far into one, or start fresh. You can also attach your own reference images.
 - **Download** the SVG source, copy it, or export a PNG at 512 to 4096 px. Raster results download as PNG at their original size.
+- **Import your own SVG** (button, drag and drop, or paste) and edit it with prompts, the same as a generated one. PNG, JPEG and WebP import too.
 - **Edit the code.** The Code tab shows the SVG source; change it and apply the edit as a new version.
 - Versions and prompts are kept in your browser, so a reload does not lose work.
 

@@ -74,6 +74,7 @@
             </div>
           </div>
           <input id="fileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+          <input id="importInput" type="file" accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp" hidden>
         </form>
       </section>
 
@@ -89,6 +90,7 @@
             <button type="button" class="swatch swatch-dark" data-bg="dark" title="Black background" aria-label="Black background"></button>
           </div>
           <div class="canvas-actions">
+            <button type="button" id="importButton" class="btn" title="Open an SVG (or PNG, JPEG, WebP) from your computer and edit it with prompts">Import SVG</button>
             <button type="button" id="copyCode" class="btn" disabled>Copy code</button>
             <button type="button" id="downloadSvg" class="btn" disabled>Download SVG</button>
             <div class="split">
