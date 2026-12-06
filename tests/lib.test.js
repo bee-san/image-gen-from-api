@@ -332,3 +332,62 @@ test('applyAnswers appends only answered questions', () => {
   assert.equal(out, 'A fox logo. Colours: Warm oranges. Background: Transparent');
   assert.equal(lib.applyAnswers('A fox logo', []), 'A fox logo');
 });
+
+test('sizeToPixels converts units at the chosen DPI', () => {
+  assert.deepEqual(lib.sizeToPixels({ width: 1200, height: 630, unit: 'px' }), { width: 1200, height: 630 });
+  assert.deepEqual(lib.sizeToPixels({ width: 3.5, height: 2, unit: 'in', dpi: 300 }), { width: 1050, height: 600 });
+  assert.deepEqual(lib.sizeToPixels({ width: 210, height: 297, unit: 'mm', dpi: 300 }), { width: 2480, height: 3508 });
+  assert.deepEqual(lib.sizeToPixels({ width: '10', height: '5', unit: 'cm', dpi: '254' }), { width: 1000, height: 500 });
+  assert.match(lib.sizeToPixels({ width: '', height: 5 }).error, /width/);
+  assert.match(lib.sizeToPixels({ width: 100, height: 100, unit: 'in', dpi: 300 }).error, /16384/);
+  assert.match(lib.sizeToPixels({ width: 1, height: 1, unit: 'in', dpi: 0 }).error, /DPI/);
+});
+
+test('closestAspect and resolutionFor pick the nearest supported values', () => {
+  const ratios = ['1:1', '16:9', '9:16', '4:3', '3:4', '2.35:1', 'auto'];
+  assert.equal(lib.closestAspect(1200, 630, ratios), '16:9');
+  assert.equal(lib.closestAspect(2480, 3508, ratios), '3:4');
+  assert.equal(lib.closestAspect(3000, 1280, ratios), '2.35:1');
+  assert.equal(lib.closestAspect(1, 1, ['auto']), null);
+  assert.equal(lib.resolutionFor(1200, ['1K', '2K', '4K']), '2K');
+  assert.equal(lib.resolutionFor(1024, ['4K', '1K']), '1K');
+  assert.equal(lib.resolutionFor(9000, ['1K', '2K']), '2K');
+  assert.equal(lib.resolutionFor(500, []), null);
+});
+
+test('buildImageRequest turns an exact size into what the model supports', () => {
+  const sized = lib.describeModel({ ...rawRaster, supported_parameters: { ...rawRaster.supported_parameters, size: { type: 'boolean' } } });
+  const target = { width: 1200, height: 630 };
+  assert.equal(lib.buildImageRequest({ model: sized, prompt: 'x', options: { aspect_ratio: '1:1', target } }).size, '1200x630');
+  assert.equal(lib.buildImageRequest({ model: sized, prompt: 'x', options: { aspect_ratio: '1:1', target } }).aspect_ratio, undefined);
+  const tiers = lib.describeModel({ ...rawVector, supported_parameters: { ...rawVector.supported_parameters, resolution: { type: 'enum', values: ['1K', '2K'] } } });
+  const body = lib.buildImageRequest({ model: tiers, prompt: 'x', options: { aspect_ratio: '1:1', target } });
+  assert.equal(body.aspect_ratio, '16:9');
+  assert.equal(body.resolution, '2K');
+  assert.equal(body.size, undefined);
+});
+
+test('fitContain, formatSize and svgLength', () => {
+  assert.deepEqual(lib.fitContain(200, 100, 1000, 1000), { x: 0, y: 250, width: 1000, height: 500 });
+  assert.equal(lib.formatSize({ width: 3.5, height: 2, unit: 'in' }), '3.5 × 2 in');
+  assert.equal(lib.svgLength(3.5, 'in'), '3.5in');
+  assert.equal(lib.svgLength(1200, 'px'), '1200');
+  const sized = lib.sizedSvg('<svg viewBox="0 0 10 5"/>', lib.svgLength(3.5, 'in'), lib.svgLength(2, 'in'));
+  assert.equal(sized, '<svg viewBox="0 0 10 5" width="3.5in" height="2in"/>');
+  assert.deepEqual([lib.svgDimensions(sized).width, lib.svgDimensions(sized).height], [336, 192]);
+});
+
+test('setPngDpi writes a valid pHYs chunk after IHDR', () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8Dwn4GBgYGJAQoAHxcCAr7cPbUAAAAASUVORK5CYII=', 'base64');
+  const out = lib.setPngDpi(new Uint8Array(png), 300);
+  assert.equal(out.length, png.length + 21);
+  assert.equal(Buffer.from(out.subarray(37, 41)).toString(), 'pHYs');
+  const view = new DataView(out.buffer);
+  assert.equal(view.getUint32(41), 11811);
+  assert.equal(out[49], 1);
+  assert.equal(view.getUint32(50), 0x78a53f76, 'CRC matches zlib');
+  const again = lib.setPngDpi(out, 72);
+  assert.equal(again.length, out.length, 'replaces rather than duplicates');
+  assert.equal(new DataView(again.buffer).getUint32(41), 2835);
+  assert.deepEqual(lib.setPngDpi(new Uint8Array([1, 2, 3]), 300), new Uint8Array([1, 2, 3]));
+});
