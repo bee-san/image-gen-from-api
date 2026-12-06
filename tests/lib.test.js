@@ -391,3 +391,10 @@ test('setPngDpi writes a valid pHYs chunk after IHDR', () => {
   assert.equal(new DataView(again.buffer).getUint32(41), 2835);
   assert.deepEqual(lib.setPngDpi(new Uint8Array([1, 2, 3]), 300), new Uint8Array([1, 2, 3]));
 });
+
+test('trading card presets cover US and Japan sizes', () => {
+  const us = lib.SIZE_PRESETS.find((p) => p.id === 'tcg-us');
+  const jp = lib.SIZE_PRESETS.find((p) => p.id === 'tcg-jp');
+  assert.deepEqual(lib.sizeToPixels(us), { width: 744, height: 1039 });
+  assert.deepEqual(lib.sizeToPixels(jp), { width: 697, height: 1016 });
+});

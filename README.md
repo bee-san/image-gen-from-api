@@ -10,7 +10,7 @@ An SVG-first image studio for [OpenRouter](https://openrouter.ai). Paste your AP
 - **Prefers SVG.** Models marked `SVG` return real vector code, and the app asks for it automatically. Other models return PNG.
 - **Refine by chatting.** Each follow-up can edit the current image (it is sent back to the model as a reference), combine all prompts so far into one, or start fresh. You can also attach reference files of any type; the model decides what it accepts.
 - **Download** the SVG source, copy it, or export a PNG at 512 to 4096 px. Raster results download as PNG at their original size.
-- **Exact size** in px, in, cm or mm (with DPI), or pick a preset like A4 or a business card. Models that take exact pixel sizes get them; others get the nearest aspect ratio, and the SVG and PNG downloads come out at exactly that size (the PNG records its DPI for print).
+- **Exact size** in px, in, cm or mm (with DPI), or pick a preset like A4, a business card, or a trading card (US 63 × 88 mm or Japan 59 × 86 mm). Models that take exact pixel sizes get them; others get the nearest aspect ratio, and the SVG and PNG downloads come out at exactly that size (the PNG records its DPI for print).
 - **Tabs.** "New" opens a fresh image in its own tab; every tab is kept under "Previous", where you can reopen or delete it.
 - **Compare models.** Tick "Pick several" in the dropdown, choose up to six, and the same prompt runs on all of them and shows in a grid.
 - **"Ask me first".** A fast chat model (DeepSeek Flash) asks up to three questions about details the prompt leaves open, such as colours, and adds your answers to the prompt.
