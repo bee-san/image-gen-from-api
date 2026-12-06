@@ -171,6 +171,8 @@ export const SIZE_PRESETS = [
   { id: 'a4', label: 'A4 210 × 297 mm', width: 210, height: 297, unit: 'mm', dpi: 300 },
   { id: 'letter', label: 'US Letter 8.5 × 11 in', width: 8.5, height: 11, unit: 'in', dpi: 300 },
   { id: 'card', label: 'Business card 3.5 × 2 in', width: 3.5, height: 2, unit: 'in', dpi: 300 },
+  { id: 'tcg-us', label: 'Trading card, US size 63 × 88 mm', width: 63, height: 88, unit: 'mm', dpi: 300 },
+  { id: 'tcg-jp', label: 'Trading card, Japan size 59 × 86 mm', width: 59, height: 86, unit: 'mm', dpi: 300 },
   { id: 'poster', label: 'Poster 18 × 24 in', width: 18, height: 24, unit: 'in', dpi: 150 },
 ];
 
