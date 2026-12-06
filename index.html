@@ -26,13 +26,27 @@
         <span class="brand-tag">SVG-first image studio for OpenRouter</span>
       </div>
       <div class="topbar-actions">
-        <button type="button" id="newSession" class="btn btn-quiet" hidden>New session</button>
         <button type="button" id="keyButton" class="keychip" data-state="missing">
           <span class="keychip-dot" aria-hidden="true"></span>
           <span id="keyLabel">Add API key</span>
         </button>
       </div>
     </header>
+
+    <nav class="tabbar" aria-label="Image sessions">
+      <div class="previous-field">
+        <button type="button" id="previousButton" class="btn btn-quiet previous-button" aria-haspopup="true" aria-expanded="false" aria-controls="previousPanel">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h8"/></svg>
+          Previous <span id="previousCount" class="count"></span>
+        </button>
+        <div id="previousPanel" class="previous-panel" hidden></div>
+      </div>
+      <div id="sessionTabs" class="session-tabs" role="tablist" aria-label="Open sessions"></div>
+      <button type="button" id="newTab" class="btn btn-quiet new-tab" title="Start a new image in a new tab. This one is kept under Previous.">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+        New
+      </button>
+    </nav>
 
     <main class="workspace">
       <section class="chat" id="chat" aria-label="Prompt and conversation">
@@ -99,7 +113,8 @@
             <button type="button" id="downloadSvg" class="btn" disabled>Download SVG</button>
             <div class="split">
               <button type="button" id="downloadPng" class="btn" disabled>Download PNG</button>
-              <select id="pngSize" aria-label="PNG size, longest edge" disabled>
+              <select id="pngSize" aria-label="PNG size" disabled>
+                <option value="exact" id="pngExact" hidden>Exact size</option>
                 <option value="512">512 px</option>
                 <option value="1024">1024 px</option>
                 <option value="2048">2048 px</option>

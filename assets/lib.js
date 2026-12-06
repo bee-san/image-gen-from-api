@@ -74,6 +74,7 @@ export function describeModel(raw) {
       quality: enumOf('quality'),
       background: enumOf('background'),
       seed: Boolean(sp.seed),
+      size: Boolean(sp.size),
     },
   };
 }
@@ -118,6 +119,19 @@ export function buildImageRequest({ model, prompt, options = {}, references = []
     const value = options[key];
     if (value && model.params[key].includes(value)) body[key] = value;
   }
+  const target = options.target;
+  if (target?.width && target?.height) {
+    // An exact size wins over the aspect and resolution menus.
+    delete body.aspect_ratio;
+    delete body.resolution;
+    if (model.params.size) body.size = `${target.width}x${target.height}`;
+    else {
+      const ratio = closestAspect(target.width, target.height, model.params.aspect_ratio);
+      const tier = resolutionFor(Math.max(target.width, target.height), model.params.resolution);
+      if (ratio) body.aspect_ratio = ratio;
+      if (tier) body.resolution = tier;
+    }
+  }
   let format = resolveFormat(model, options.format);
   if (body.background === 'transparent' && format === 'jpeg') {
     format = ['png', 'webp'].find((f) => model.formats.includes(f)) || format;
@@ -139,6 +153,135 @@ export function joinPrompts(parts) {
   return clean
     .map((p, i) => (i < clean.length - 1 && !/[.!?…:;,]$/.test(p) ? `${p}.` : p))
     .join(' ');
+}
+
+/* ---------- sizes ---------- */
+
+/** Units for an exact output size, with how many of each fit in an inch. */
+export const SIZE_UNITS = { px: 0, in: 1, cm: 2.54, mm: 25.4 };
+export const MAX_SIDE_PX = 16384;
+const RESOLUTION_PX = { 512: 512, 768: 768, '1K': 1024, '1.5K': 1536, '2K': 2048, '2.5K': 2560, '3.5K': 3584, '4K': 4096, '8K': 8192 };
+
+export const SIZE_PRESETS = [
+  { id: 'square', label: 'Square 1024 px', width: 1024, height: 1024, unit: 'px' },
+  { id: 'icon', label: 'App icon 512 px', width: 512, height: 512, unit: 'px' },
+  { id: 'hd', label: 'Full HD 1920 × 1080 px', width: 1920, height: 1080, unit: 'px' },
+  { id: 'og', label: 'Social card 1200 × 630 px', width: 1200, height: 630, unit: 'px' },
+  { id: 'portrait', label: 'Portrait post 1080 × 1350 px', width: 1080, height: 1350, unit: 'px' },
+  { id: 'a4', label: 'A4 210 × 297 mm', width: 210, height: 297, unit: 'mm', dpi: 300 },
+  { id: 'letter', label: 'US Letter 8.5 × 11 in', width: 8.5, height: 11, unit: 'in', dpi: 300 },
+  { id: 'card', label: 'Business card 3.5 × 2 in', width: 3.5, height: 2, unit: 'in', dpi: 300 },
+  { id: 'poster', label: 'Poster 18 × 24 in', width: 18, height: 24, unit: 'in', dpi: 150 },
+];
+
+/**
+ * Turn a size in px, in, cm or mm into whole pixels.
+ * Returns { width, height } or { error } when the numbers cannot work.
+ */
+export function sizeToPixels({ width, height, unit = 'px', dpi = 300 } = {}) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!(w > 0 && h > 0)) return { error: 'Enter a width and a height.' };
+  if (!(unit in SIZE_UNITS)) return { error: 'Pick a unit.' };
+  const perInch = SIZE_UNITS[unit];
+  const density = Number(dpi);
+  if (perInch && !(density >= 10 && density <= 2400)) return { error: 'DPI must be between 10 and 2400.' };
+  const scale = perInch ? density / perInch : 1;
+  const px = { width: Math.round(w * scale), height: Math.round(h * scale) };
+  if (px.width < 1 || px.height < 1) return { error: 'That is smaller than one pixel.' };
+  if (px.width > MAX_SIDE_PX || px.height > MAX_SIDE_PX) return { error: `Each side can be at most ${MAX_SIDE_PX} px.` };
+  return px;
+}
+
+function ratioValue(text) {
+  const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(text));
+  return m && Number(m[2]) > 0 ? Number(m[1]) / Number(m[2]) : 0;
+}
+
+/** The supported aspect ratio closest to width:height, or null. */
+export function closestAspect(width, height, values = []) {
+  const want = Math.log(width / height);
+  let best = null;
+  let bestDiff = Infinity;
+  for (const value of values) {
+    const r = ratioValue(value);
+    if (!r) continue;
+    const diff = Math.abs(Math.log(r) - want);
+    if (diff < bestDiff) [best, bestDiff] = [value, diff];
+  }
+  return best;
+}
+
+/** The smallest supported resolution tier that covers `edge` pixels, else the largest. */
+export function resolutionFor(edge, values = []) {
+  const known = values.filter((v) => RESOLUTION_PX[v]).sort((a, b) => RESOLUTION_PX[a] - RESOLUTION_PX[b]);
+  return known.find((v) => RESOLUTION_PX[v] >= edge) || known.at(-1) || null;
+}
+
+/** Where to draw a (w, h) image inside a (W, H) box so it fits without cropping. */
+export function fitContain(width, height, boxWidth, boxHeight) {
+  const scale = Math.min(boxWidth / width, boxHeight / height);
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  return { x: Math.round((boxWidth - w) / 2), y: Math.round((boxHeight - h) / 2), width: w, height: h };
+}
+
+/** Format a size for people: "3.5 × 2 in", "1024 × 1024 px". */
+export function formatSize({ width, height, unit = 'px' }) {
+  const n = (v) => String(Math.round(Number(v) * 1000) / 1000);
+  return `${n(width)} × ${n(height)} ${unit}`;
+}
+
+/** SVG width/height attribute for a size: plain numbers for px, units otherwise. */
+export function svgLength(value, unit) {
+  const n = String(Math.round(Number(value) * 10000) / 10000);
+  return unit === 'px' ? n : `${n}${unit}`;
+}
+
+let crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (const b of bytes) crc = crcTable[(crc ^ b) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Record a DPI in a PNG (its pHYs chunk), so print software knows the physical size. */
+export function setPngDpi(bytes, dpi) {
+  const isPng = bytes.length > 33 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[12] === 0x49 && bytes[13] === 0x48;
+  if (!isPng || !(dpi > 0)) return bytes;
+  const ppm = Math.round(dpi / 0.0254);
+  const chunk = new Uint8Array(21);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, 9);
+  chunk.set([0x70, 0x48, 0x59, 0x73], 4);
+  view.setUint32(8, ppm);
+  view.setUint32(12, ppm);
+  chunk[16] = 1;
+  view.setUint32(17, crc32(chunk.subarray(4, 17)));
+  // Drop any pHYs already there, then put ours straight after IHDR.
+  const parts = [bytes.subarray(0, 33), chunk];
+  let i = 33;
+  while (i + 12 <= bytes.length) {
+    const len = new DataView(bytes.buffer, bytes.byteOffset + i).getUint32(0);
+    const type = String.fromCharCode(...bytes.subarray(i + 4, i + 8));
+    if (type !== 'pHYs') parts.push(bytes.subarray(i, i + 12 + len));
+    i += 12 + len;
+  }
+  const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
 }
 
 /* ---------- clarifying questions ---------- */

@@ -11,6 +11,13 @@ import {
   buildQuestionRequest,
   parseQuestions,
   applyAnswers,
+  SIZE_UNITS,
+  SIZE_PRESETS,
+  sizeToPixels,
+  fitContain,
+  formatSize,
+  svgLength,
+  setPngDpi,
   joinPrompts,
   parseImageEntry,
   parseImageResult,
@@ -69,6 +76,9 @@ const state = {
   followUp: 'edit',
   bg: 'grid',
   pngSize: 2048,
+  size: { preset: '', width: '', height: '', unit: 'px', dpi: '300' },
+  sessions: [],
+  sessionId: null,
   svgOnly: false,
   view: 'preview',
   messages: [],
@@ -193,6 +203,10 @@ function loadSettings() {
     if (FOLLOW_UPS.some((f) => f.value === saved.followUp)) state.followUp = saved.followUp;
     if (['grid', 'light', 'dark'].includes(saved.bg)) state.bg = saved.bg;
     if ([512, 1024, 2048, 4096].includes(saved.pngSize)) state.pngSize = saved.pngSize;
+    if (saved.size && typeof saved.size === 'object') {
+      for (const key of Object.keys(state.size)) if (typeof saved.size[key] === 'string') state.size[key] = saved.size[key];
+      if (!(state.size.unit in SIZE_UNITS)) state.size.unit = 'px';
+    }
     state.svgOnly = Boolean(saved.svgOnly);
   } catch {
     /* corrupt or blocked storage: start with defaults */
@@ -208,8 +222,8 @@ function loadSettings() {
 
 function saveSettings() {
   try {
-    const { modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly } = state;
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly }));
+    const { modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly, size } = state;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ modelId, extraIds, multi, options, followUp, bg, pngSize, svgOnly, size }));
   } catch {
     /* ignore */
   }
@@ -261,21 +275,96 @@ const sessionStore = {
       /* quota or private mode: keep working in memory */
     }
   },
+  delete(key) {
+    if (!this.db) return;
+    try {
+      this.db.transaction('kv', 'readwrite').objectStore('kv').delete(key);
+    } catch {
+      /* ignore */
+    }
+  },
 };
 
+/*
+ * Sessions. Each tab is one session: its chat, its versions and its draft prompt.
+ * IndexedDB holds 'sessions' (the list shown in tabs and under Previous) and
+ * 'session:<id>' (the contents). The open session is remembered in localStorage.
+ */
+const ACTIVE_KEY = 'plotter:active';
+
+function sessionMeta(id = state.sessionId) {
+  return state.sessions.find((s) => s.id === id) || null;
+}
+
+function sessionTitle() {
+  const first = state.messages.find((m) => m.role === 'user')?.text || currentVersion()?.prompt || '';
+  return first.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New image';
+}
+
+function saveSessionList() {
+  sessionStore.set('sessions', state.sessions);
+  try {
+    localStorage.setItem(ACTIVE_KEY, state.sessionId || '');
+  } catch {
+    /* ignore */
+  }
+}
+
+let thumbTimer = 0;
 function saveSession() {
-  sessionStore.set('session', {
+  if (!state.sessionId) return;
+  sessionStore.set(`session:${state.sessionId}`, {
     seq: state.seq,
     currentId: state.currentId,
+    draft: $('prompt').value,
     messages: state.messages.map(({ job, ...message }) => message),
     versions: state.versions.map(({ url, ...version }) => version),
   });
+  const meta = sessionMeta();
+  if (meta) {
+    meta.title = sessionTitle();
+    meta.count = state.versions.length;
+    meta.updatedAt = Date.now();
+    meta.open = true;
+  }
+  saveSessionList();
+  renderTabs();
+  clearTimeout(thumbTimer);
+  thumbTimer = setTimeout(updateThumb, 300);
 }
 
-async function restoreSession() {
-  await sessionStore.open();
-  const saved = await sessionStore.get('session');
-  if (!saved || !Array.isArray(saved.versions) || !Array.isArray(saved.messages)) return;
+/** A small preview of the current image for the tab and the Previous list. */
+async function updateThumb() {
+  const meta = sessionMeta();
+  const version = currentVersion();
+  if (!meta) return;
+  if (!version) {
+    meta.thumb = '';
+  } else {
+    try {
+      const size = fitWithin(version.width, version.height, 96);
+      const canvas =
+        version.kind === 'svg'
+          ? await svgToCanvas(version.svg, size.width, size.height, '#ffffff')
+          : drawToCanvas(await loadImage(version.url), size.width, size.height, '#ffffff');
+      meta.thumb = canvas.toDataURL('image/jpeg', 0.8);
+    } catch {
+      return;
+    }
+  }
+  saveSessionList();
+  renderTabs();
+}
+
+function clearWorkspace() {
+  for (const version of state.versions) URL.revokeObjectURL(version.url);
+  for (const attachment of state.attachments) if (attachment.url) URL.revokeObjectURL(attachment.url);
+  Object.assign(state, { messages: [], versions: [], attachments: [], currentId: null, seq: 0, codeFor: null, view: 'preview', grid: null, questions: null });
+}
+
+async function loadSessionData(id) {
+  const saved = await sessionStore.get(`session:${id}`);
+  if (!saved || !Array.isArray(saved.versions) || !Array.isArray(saved.messages)) return '';
   for (const version of saved.versions) {
     try {
       attachUrl(version);
@@ -288,6 +377,216 @@ async function restoreSession() {
   state.messages = saved.messages.filter((m) => m.role !== 'result' || known.has(m.versionId));
   state.seq = Number(saved.seq) || state.versions.length;
   state.currentId = known.has(saved.currentId) ? saved.currentId : state.versions.at(-1)?.id || null;
+  return typeof saved.draft === 'string' ? saved.draft : '';
+}
+
+function newSessionMeta() {
+  const meta = { id: uid(), title: 'New image', count: 0, thumb: '', createdAt: Date.now(), updatedAt: Date.now(), open: true };
+  state.sessions.push(meta);
+  return meta;
+}
+
+/** Make `id` the session on screen. The one being left is saved first. */
+async function openSession(id) {
+  if (state.pending) {
+    toast('Wait for the image to finish first.');
+    return;
+  }
+  if (id === state.sessionId) {
+    closePreviousPanel();
+    return;
+  }
+  saveSession();
+  clearWorkspace();
+  state.sessionId = id;
+  const meta = sessionMeta(id);
+  if (meta) meta.open = true;
+  const input = $('prompt');
+  input.value = '';
+  renderAll();
+  const draft = await loadSessionData(id);
+  input.value = draft;
+  autoGrow(input);
+  saveSessionList();
+  closePreviousPanel();
+  renderAll();
+  scrollMessagesToEnd();
+  input.focus();
+}
+
+function newTab() {
+  if (state.pending) {
+    toast('Wait for the image to finish first.');
+    return;
+  }
+  // An untouched blank tab is reused rather than piling up empty ones.
+  const meta = sessionMeta();
+  if (meta && !state.messages.length && !state.versions.length && !$('prompt').value.trim()) {
+    $('prompt').focus();
+    return;
+  }
+  openSession(newSessionMeta().id);
+}
+
+/** Close a tab. The session stays under Previous. */
+function closeTab(id) {
+  const meta = sessionMeta(id);
+  if (!meta) return;
+  if (id === state.sessionId && state.pending) {
+    toast('Wait for the image to finish first.');
+    return;
+  }
+  const empty = !meta.count && id === state.sessionId && !state.messages.length && !$('prompt').value.trim();
+  if (id !== state.sessionId) {
+    meta.open = false;
+    saveSessionList();
+    renderTabs();
+    return;
+  }
+  saveSession();
+  meta.open = false;
+  if (empty) removeSession(id);
+  const next = [...state.sessions].filter((s) => s.open && s.id !== id).sort((x, y) => y.updatedAt - x.updatedAt)[0];
+  state.sessionId = null;
+  openSession(next ? next.id : newSessionMeta().id);
+}
+
+function removeSession(id) {
+  state.sessions = state.sessions.filter((s) => s.id !== id);
+  sessionStore.delete(`session:${id}`);
+  saveSessionList();
+}
+
+function deleteSession(id) {
+  const meta = sessionMeta(id);
+  if (!meta) return;
+  if (!confirm(`Delete "${meta.title}" and its ${meta.count || 0} image${meta.count === 1 ? '' : 's'}? This cannot be undone.`)) return;
+  if (id === state.sessionId) {
+    if (state.pending) {
+      toast('Wait for the image to finish first.');
+      return;
+    }
+    removeSession(id);
+    clearWorkspace();
+    state.sessionId = null;
+    const next = [...state.sessions].filter((s) => s.open).sort((x, y) => y.updatedAt - x.updatedAt)[0];
+    openSession(next ? next.id : newSessionMeta().id);
+  } else {
+    removeSession(id);
+  }
+  renderTabs();
+  renderPreviousPanel();
+}
+
+async function restoreSessions() {
+  await sessionStore.open();
+  const list = await sessionStore.get('sessions');
+  state.sessions = Array.isArray(list) ? list.filter((s) => s && typeof s.id === 'string') : [];
+  if (!state.sessions.length) {
+    // Move a single-session save from the previous version of the app into its own tab.
+    const legacy = await sessionStore.get('session');
+    if (legacy?.versions?.length || legacy?.messages?.length) {
+      const meta = newSessionMeta();
+      sessionStore.set(`session:${meta.id}`, legacy);
+      sessionStore.delete('session');
+    }
+  }
+  let active = '';
+  try {
+    active = localStorage.getItem(ACTIVE_KEY) || '';
+  } catch {
+    /* ignore */
+  }
+  const meta = sessionMeta(active) || [...state.sessions].filter((s) => s.open).sort((x, y) => y.updatedAt - x.updatedAt)[0] || newSessionMeta();
+  meta.open = true;
+  state.sessionId = meta.id;
+  const draft = await loadSessionData(meta.id);
+  $('prompt').value = draft;
+  autoGrow($('prompt'));
+  saveSessionList();
+  if (meta.count !== state.versions.length || (!meta.thumb && state.versions.length)) saveSession();
+}
+
+function timeAgo(ms) {
+  const minutes = Math.round((Date.now() - ms) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function thumbOf(meta) {
+  return meta.thumb ? h('img', { src: meta.thumb, alt: '' }) : h('span', { class: 'session-thumb-empty', 'aria-hidden': 'true' });
+}
+
+function renderTabs() {
+  const open = state.sessions.filter((s) => s.open).sort((x, y) => x.createdAt - y.createdAt);
+  $('sessionTabs').replaceChildren(
+    ...open.map((meta) =>
+      h(
+        'div',
+        { class: 'session-tab', dataset: { active: String(meta.id === state.sessionId) } },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'session-tab-open',
+            role: 'tab',
+            'aria-selected': String(meta.id === state.sessionId),
+            title: meta.title,
+            onclick: () => openSession(meta.id),
+          },
+          thumbOf(meta),
+          h('span', { class: 'session-tab-title' }, meta.title),
+        ),
+        h('button', { type: 'button', class: 'session-tab-close', title: 'Close tab (kept under Previous)', 'aria-label': `Close ${meta.title}`, onclick: () => closeTab(meta.id) }, '×'),
+      ),
+    ),
+  );
+  const saved = state.sessions.filter((s) => s.count > 0).length;
+  $('previousCount').textContent = saved ? String(saved) : '';
+  $('sessionTabs').querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (!$('previousPanel').hidden) renderPreviousPanel();
+}
+
+function renderPreviousPanel() {
+  const list = [...state.sessions].filter((s) => s.count > 0 || s.id === state.sessionId).sort((x, y) => y.updatedAt - x.updatedAt);
+  const rows = list.map((meta) =>
+    h(
+      'div',
+      { class: 'previous-row', dataset: { active: String(meta.id === state.sessionId) } },
+      h(
+        'button',
+        { type: 'button', class: 'previous-open', onclick: () => openSession(meta.id) },
+        thumbOf(meta),
+        h(
+          'span',
+          { class: 'previous-text' },
+          h('span', { class: 'previous-title' }, meta.title),
+          h('span', { class: 'previous-meta' }, `${meta.count || 0} image${meta.count === 1 ? '' : 's'} · ${timeAgo(meta.updatedAt)}${meta.open ? '' : ' · closed'}`),
+        ),
+      ),
+      h('button', { type: 'button', class: 'btn btn-quiet previous-delete', title: 'Delete this session', 'aria-label': `Delete ${meta.title}`, onclick: () => deleteSession(meta.id) }, 'Delete'),
+    ),
+  );
+  $('previousPanel').replaceChildren(
+    h('p', { class: 'label', style: 'padding: 6px 8px 2px' }, 'Previous sessions'),
+    ...(rows.length ? rows : [h('p', { class: 'previous-empty' }, 'Nothing saved yet. Every tab you work in is kept here.')]),
+  );
+}
+
+function openPreviousPanel() {
+  renderPreviousPanel();
+  $('previousPanel').hidden = false;
+  $('previousButton').setAttribute('aria-expanded', 'true');
+  $('previousPanel').querySelector('.previous-open')?.focus();
+}
+
+function closePreviousPanel() {
+  if ($('previousPanel').hidden) return;
+  $('previousPanel').hidden = true;
+  $('previousButton').setAttribute('aria-expanded', 'false');
 }
 
 /* ---------- versions ---------- */
@@ -630,7 +929,7 @@ async function submitPrompt() {
       /* the request still goes out; only the chat preview is missing */
     }
   }
-  const job = { text, mode, baseId: mode === 'fresh' ? null : state.currentId, attachments, modelIds: selectedModels().map((m) => m.id) };
+  const job = { text, mode, baseId: mode === 'fresh' ? null : state.currentId, attachments, modelIds: selectedModels().map((m) => m.id), target: currentTarget() };
   state.attachments = [];
   state.questions = null;
   input.value = '';
@@ -657,17 +956,23 @@ async function runOne(job, model, batch) {
   if (mode === 'edit') references.push(await versionReference(base, model.refs));
   for (const attachment of job.attachments) references.push(await blobReference(attachment.blob, attachment, model.refs));
   if ((model.refs?.min || 0) > references.length) throw new Error('This model needs a reference image. Attach one, or edit an existing image.');
-  const body = buildImageRequest({ model, prompt, options: state.options, references, stream: true });
+  const target = job.target || null;
+  const body = buildImageRequest({ model, prompt, options: { ...state.options, target: target?.px }, references, stream: true });
   const onPartial = batch.id ? () => {} : showPartial;
   const { entry, usage } = await requestImage(body, batch.controller.signal, onPartial);
   if (!entry) throw new Error('The model finished without returning an image.');
   if (!entry.bytes) throw new Error(`The image came back as a link instead of inline data: ${entry.url}`);
-  const fields =
+  let fields =
     entry.mediaType === 'image/svg+xml'
       ? svgVersionFields(bytesToText(entry.bytes))
       : await rasterVersionFields(entry.bytes, entry.mediaType);
+  if (target && fields.kind === 'svg') {
+    // Write the exact size into the SVG itself, in the unit that was asked for.
+    fields = svgVersionFields(sizedSvg(fields.svg, svgLength(target.width, target.unit), svgLength(target.height, target.unit)));
+  }
   const version = addVersion({
     ...fields,
+    target,
     prompt,
     lineage,
     modelId: model.id,
@@ -1110,6 +1415,109 @@ function setModel(id) {
   renderComposer();
 }
 
+/** The exact size asked for, or null: { width, height, unit, dpi, px: { width, height } }. */
+function currentTarget() {
+  const { width, height, unit, dpi } = state.size;
+  if (!width && !height) return null;
+  const px = sizeToPixels({ width, height, unit, dpi });
+  if (px.error) return null;
+  return { width: Number(width), height: Number(height), unit, dpi: Number(dpi) || 300, px };
+}
+
+function sizeHint(model) {
+  const { width, height, unit, dpi } = state.size;
+  if (!width && !height) return { text: 'Any size. The model picks, guided by Aspect above.', tone: '' };
+  const px = sizeToPixels({ width, height, unit, dpi });
+  if (px.error) return { text: px.error, tone: 'error' };
+  const pixels = `${px.width} × ${px.height} px`;
+  const how = model?.params.size
+    ? 'Sent to the model as an exact size.'
+    : 'The model gets the nearest shape it supports; downloads come out at exactly this size.';
+  return { text: `${unit === 'px' ? '' : '= '}${pixels}. ${how}`, tone: '' };
+}
+
+function renderSizeField(model) {
+  const size = state.size;
+  const update = (patch) => {
+    Object.assign(state.size, patch);
+    saveSettings();
+    const hint = sizeHint(selectedModel());
+    const el = document.querySelector('.size-hint');
+    if (el) {
+      el.textContent = hint.text;
+      el.dataset.tone = hint.tone;
+    }
+    const dpiWrap = document.querySelector('.size-dpi');
+    if (dpiWrap) dpiWrap.hidden = state.size.unit === 'px';
+    renderCanvasBar();
+  };
+  const numberInput = (key, label) =>
+    h('input', {
+      type: 'text',
+      inputMode: 'decimal',
+      placeholder: key === 'width' ? 'Width' : 'Height',
+      'aria-label': label,
+      value: size[key],
+      oninput: (event) => {
+        const clean = event.target.value.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1').slice(0, 8);
+        event.target.value = clean;
+        document.querySelector('.size-preset').value = '';
+        update({ [key]: clean, preset: '' });
+      },
+    });
+  const preset = h(
+    'select',
+    {
+      class: 'size-preset',
+      'aria-label': 'Size preset',
+      onchange: (event) => {
+        const found = SIZE_PRESETS.find((p) => p.id === event.target.value);
+        if (event.target.value === 'any') Object.assign(state.size, { preset: '', width: '', height: '' });
+        else if (found) Object.assign(state.size, { preset: found.id, width: String(found.width), height: String(found.height), unit: found.unit, dpi: String(found.dpi || state.size.dpi || 300) });
+        saveSettings();
+        renderOptions();
+        renderCanvasBar();
+      },
+    },
+    h('option', { value: '' }, size.width || size.height ? 'Custom size' : 'Any size'),
+    h('option', { value: 'any' }, 'Any size (let the model choose)'),
+    SIZE_PRESETS.map((p) => h('option', { value: p.id }, p.label)),
+  );
+  preset.value = SIZE_PRESETS.some((p) => p.id === size.preset) ? size.preset : '';
+  const unit = h(
+    'select',
+    { 'aria-label': 'Unit', onchange: (event) => update({ unit: event.target.value, preset: '' }) },
+    h('option', { value: 'px' }, 'px'),
+    h('option', { value: 'in' }, 'in'),
+    h('option', { value: 'cm' }, 'cm'),
+    h('option', { value: 'mm' }, 'mm'),
+  );
+  unit.value = size.unit;
+  const dpi = h(
+    'label',
+    { class: 'size-dpi', hidden: size.unit === 'px', title: 'Dots per inch: how many pixels each inch becomes. 300 for print, 150 for posters, 72 to 96 for screens.' },
+    h('input', {
+      type: 'text',
+      inputMode: 'numeric',
+      'aria-label': 'DPI',
+      value: size.dpi,
+      oninput: (event) => {
+        event.target.value = event.target.value.replace(/\D/g, '').slice(0, 4);
+        update({ dpi: event.target.value, preset: '' });
+      },
+    }),
+    ' dpi',
+  );
+  const hint = sizeHint(model);
+  return h(
+    'div',
+    { class: 'size-field' },
+    h('span', { class: 'size-head' }, 'Exact size'),
+    h('div', { class: 'size-row' }, preset, numberInput('width', 'Width'), h('span', { class: 'size-times' }, '×'), numberInput('height', 'Height'), unit, dpi),
+    h('p', { class: 'size-hint', dataset: { tone: hint.tone } }, hint.text),
+  );
+}
+
 function renderOptions() {
   const model = selectedModel();
   const box = $('options');
@@ -1137,6 +1545,7 @@ function renderOptions() {
     select.value = state.options[def.key] || fallback;
     controls.push(h('label', { class: 'option' }, h('span', {}, def.label), select));
   }
+  controls.push(renderSizeField(model));
   if (model.params.seed) {
     controls.push(
       h(
@@ -1164,7 +1573,10 @@ function renderOptions() {
 /* ---------- rendering: chat ---------- */
 
 function versionMeta(version) {
-  const parts = [formatLabel(version.mediaType), `${Math.round(version.width)} × ${Math.round(version.height)}`];
+  const parts = [formatLabel(version.mediaType)];
+  if (version.target) {
+    parts.push(formatSize(version.target) + (version.target.unit === 'px' ? '' : ` @ ${version.target.dpi} dpi`));
+  } else parts.push(`${Math.round(version.width)} × ${Math.round(version.height)}`);
   if (version.source === 'manual') parts.push('edited by hand');
   else if (version.source === 'import') parts.push('imported');
   else parts.push(version.modelName);
@@ -1497,18 +1909,25 @@ function renderCanvasBar() {
   $('copyCode').disabled = !isSvg;
   $('downloadSvg').disabled = !isSvg;
   $('downloadPng').disabled = !version;
-  $('pngSize').disabled = !isSvg;
-  $('pngSize').value = String(state.pngSize);
+  const exact = $('pngExact');
+  exact.hidden = !version?.target;
+  if (version?.target) {
+    exact.textContent = `Exact ${version.target.px.width} × ${version.target.px.height} px`;
+    $('pngSize').value = 'exact';
+  } else {
+    $('pngSize').value = String(state.pngSize);
+  }
+  $('pngSize').disabled = !version || (!isSvg && !version.target);
   const noCode = version && !isSvg ? 'This version is a raster image. Pick a model marked SVG for code.' : '';
   $('copyCode').title = noCode;
   $('downloadSvg').title = noCode;
   $('pngSize').title = version && !isSvg ? 'Raster images download at their original size.' : '';
   const inBatch = version?.batchId && state.versions.filter((v) => v.batchId === version.batchId).length > 1;
   $('showGrid').hidden = !inBatch || Boolean(state.grid) || showCode;
-  $('newSession').hidden = !state.messages.length && !state.versions.length;
 }
 
 function renderAll() {
+  renderTabs();
   renderKeyChip();
   renderModelButton();
   renderMessages();
@@ -1521,13 +1940,35 @@ function renderAll() {
 
 /* ---------- downloads ---------- */
 
+/** PNG at exactly the requested pixels, the image fitted inside without cropping, with its DPI recorded. */
+async function exactPng(version) {
+  const { px, unit, dpi } = version.target;
+  const fit = fitContain(version.width, version.height, px.width, px.height);
+  let source;
+  if (version.kind === 'svg') {
+    const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sizedSvg(version.svg, fit.width, fit.height))}`;
+    source = await loadImage(url);
+  } else {
+    source = await loadImage(version.url);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = px.width;
+  canvas.height = px.height;
+  canvas.getContext('2d').drawImage(source, fit.x, fit.y, fit.width, fit.height);
+  const blob = await canvasToBlob(canvas);
+  const bytes = setPngDpi(new Uint8Array(await blob.arrayBuffer()), unit === 'px' ? 72 : dpi);
+  return new Blob([bytes], { type: 'image/png' });
+}
+
 async function downloadPng() {
   const version = currentVersion();
   if (!version) return;
   try {
     let blob;
-    if (version.kind === 'svg') {
-      const size = fitWithin(version.width, version.height, state.pngSize);
+    if ($('pngSize').value === 'exact' && version.target) {
+      blob = await exactPng(version);
+    } else if (version.kind === 'svg') {
+      const size = fitWithin(version.width, version.height, Number($('pngSize').value) || state.pngSize);
       blob = await canvasToBlob(await svgToCanvas(version.svg, size.width, size.height));
     } else if (version.mediaType === 'image/png') {
       blob = version.blob;
@@ -1558,17 +1999,6 @@ async function copyCode() {
   }
 }
 
-function newSession() {
-  if (state.pending) return;
-  if (state.versions.length && !confirm('Start a new session? This clears the prompts and images stored in this browser.')) return;
-  for (const version of state.versions) URL.revokeObjectURL(version.url);
-  for (const attachment of state.attachments) if (attachment.url) URL.revokeObjectURL(attachment.url);
-  Object.assign(state, { messages: [], versions: [], attachments: [], currentId: null, seq: 0, codeFor: null, view: 'preview', grid: null, questions: null });
-  saveSession();
-  renderAll();
-  $('prompt').focus();
-}
-
 /* ---------- events ---------- */
 
 function bindEvents() {
@@ -1585,7 +2015,8 @@ function bindEvents() {
     event.preventDefault();
     saveKey();
   });
-  $('newSession').addEventListener('click', newSession);
+  $('newTab').addEventListener('click', newTab);
+  $('previousButton').addEventListener('click', () => ($('previousPanel').hidden ? openPreviousPanel() : closePreviousPanel()));
 
   $('modelButton').addEventListener('click', () => ($('modelPanel').hidden ? openModelPanel() : closeModelPanel()));
   $('modelSearch').addEventListener('input', () => {
@@ -1637,6 +2068,21 @@ function bindEvents() {
   });
   document.addEventListener('pointerdown', (event) => {
     if (!$('modelPanel').hidden && !event.target.closest('.model-field')) closeModelPanel();
+    if (!$('previousPanel').hidden && !event.target.closest('.previous-field')) closePreviousPanel();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('previousPanel').hidden) {
+      closePreviousPanel();
+      $('previousButton').focus();
+    }
+  });
+  // Keep the draft prompt with its tab.
+  let draftTimer = 0;
+  $('prompt').addEventListener('input', () => {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      saveSession();
+    }, 600);
   });
 
   const prompt = $('prompt');
@@ -1704,6 +2150,7 @@ function bindEvents() {
     });
   }
   $('pngSize').addEventListener('change', (event) => {
+    if (event.target.value === 'exact') return;
     state.pngSize = Number(event.target.value);
     saveSettings();
   });
@@ -1726,7 +2173,7 @@ async function init() {
   bindEvents();
   renderAll();
   renderOptions();
-  await restoreSession();
+  await restoreSessions();
   renderAll();
   scrollMessagesToEnd();
   loadModels();
