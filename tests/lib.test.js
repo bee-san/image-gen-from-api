@@ -1,0 +1,296 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as lib from '../assets/lib.js';
+
+const rawVector = {
+  id: 'recraft/recraft-v4.1-vector',
+  name: 'Recraft: Recraft V4.1 Vector',
+  created: 1778707392,
+  supported_parameters: {
+    aspect_ratio: { type: 'enum', values: ['1:1', '16:9', 'auto'] },
+    output_format: { type: 'enum', values: ['svg'] },
+    input_references: { type: 'range', min: 0, max: 1, min_edge: 256 },
+  },
+  supports_streaming: false,
+};
+const rawRaster = {
+  id: 'openai/gpt-image-2',
+  name: 'OpenAI: GPT Image 2',
+  created: 1782264714,
+  supported_parameters: {
+    aspect_ratio: { type: 'enum', values: ['1:1', '3:2'] },
+    output_format: { type: 'enum', values: ['png', 'jpeg', 'webp'] },
+    background: { type: 'enum', values: ['auto', 'transparent', 'opaque'] },
+    quality: { type: 'enum', values: ['auto', 'low', 'high'] },
+    input_references: { type: 'range', min: 0, max: 16 },
+    seed: { type: 'boolean' },
+  },
+  supports_streaming: true,
+};
+const rawBare = { id: 'recraft/recraft-v2', name: 'Recraft: Recraft V2', created: 1796334893, supported_parameters: {} };
+const rawNeedsRef = {
+  id: 'recraft/recraft-v4-styles-vector',
+  name: 'Recraft: Recraft V4 Styles Vector',
+  created: 1787742635,
+  supported_parameters: {
+    output_format: { type: 'enum', values: ['svg'] },
+    input_references: { type: 'range', min: 1, max: 10, min_edge: 256 },
+  },
+};
+
+const vector = lib.describeModel(rawVector);
+const raster = lib.describeModel(rawRaster);
+const bare = lib.describeModel(rawBare);
+const needsRef = lib.describeModel(rawNeedsRef);
+
+test('describeModel flattens capabilities', () => {
+  assert.equal(vector.name, 'Recraft V4.1 Vector');
+  assert.equal(vector.vendor, 'Recraft');
+  assert.equal(vector.svg, true);
+  assert.deepEqual(vector.refs, { min: 0, max: 1, minEdge: 256, maxPixels: 0 });
+  assert.equal(raster.svg, false);
+  assert.equal(raster.streaming, true);
+  assert.equal(raster.params.seed, true);
+  assert.equal(bare.refs, null);
+  assert.deepEqual(bare.formats, []);
+});
+
+test('sortModels puts vector models first, newest first', () => {
+  const sorted = lib.sortModels([bare, raster, vector, needsRef]).map((m) => m.id);
+  assert.deepEqual(sorted, [needsRef.id, vector.id, bare.id, raster.id]);
+});
+
+test('pickDefaultModel prefers saved, then a vector model without required references', () => {
+  const all = lib.sortModels([bare, raster, vector, needsRef]);
+  assert.equal(lib.pickDefaultModel(all, raster.id).id, raster.id);
+  assert.equal(lib.pickDefaultModel(all, 'gone/model').id, vector.id);
+  assert.equal(lib.pickDefaultModel([needsRef, raster], null).id, needsRef.id);
+  assert.equal(lib.pickDefaultModel([raster, bare], null).id, raster.id);
+  assert.equal(lib.pickDefaultModel([], null), null);
+});
+
+test('filterModels matches every word and honours svgOnly', () => {
+  const all = [bare, raster, vector, needsRef];
+  assert.deepEqual(lib.filterModels(all, 'recraft vector').map((m) => m.id), [vector.id, needsRef.id]);
+  assert.deepEqual(lib.filterModels(all, 'GPT').map((m) => m.id), [raster.id]);
+  assert.equal(lib.filterModels(all, '', { svgOnly: true }).length, 2);
+});
+
+test('buildImageRequest prefers SVG and only sends supported options', () => {
+  const body = lib.buildImageRequest({
+    model: vector,
+    prompt: 'a fox',
+    options: { format: 'auto', aspect_ratio: '16:9', quality: 'high', background: 'transparent', seed: '7' },
+  });
+  assert.deepEqual(body, {
+    model: vector.id,
+    prompt: 'a fox',
+    aspect_ratio: '16:9',
+    output_format: 'svg',
+  });
+});
+
+test('buildImageRequest handles raster models, seeds, references and streaming', () => {
+  const body = lib.buildImageRequest({
+    model: raster,
+    prompt: 'a fox',
+    options: { format: 'jpeg', background: 'transparent', aspect_ratio: '9:16', seed: '42' },
+    references: ['data:image/png;base64,AAAA'],
+    stream: true,
+  });
+  assert.equal(body.output_format, 'png', 'transparent background needs an alpha format');
+  assert.equal(body.aspect_ratio, undefined, 'unsupported ratio is dropped');
+  assert.equal(body.seed, 42);
+  assert.equal(body.stream, true);
+  assert.deepEqual(body.input_references, [
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+  ]);
+
+  const plain = lib.buildImageRequest({ model: bare, prompt: 'x', references: ['data:,'], stream: true });
+  assert.deepEqual(plain, { model: bare.id, prompt: 'x' });
+
+  const clipped = lib.buildImageRequest({ model: vector, prompt: 'x', references: ['a', 'b', 'c'] });
+  assert.equal(clipped.input_references.length, 1);
+});
+
+test('resolveFormat falls back when the saved choice is unsupported', () => {
+  assert.equal(lib.resolveFormat(raster, 'auto'), 'png');
+  assert.equal(lib.resolveFormat(raster, 'webp'), 'webp');
+  assert.equal(lib.resolveFormat(raster, 'svg'), 'png');
+  assert.equal(lib.resolveFormat(vector, 'png'), 'svg');
+  assert.equal(lib.resolveFormat(bare, 'auto'), null);
+});
+
+test('joinPrompts builds one natural prompt', () => {
+  assert.equal(lib.joinPrompts(['A fox logo', 'make it blue', ' add a crown ']), 'A fox logo. make it blue. add a crown');
+  assert.equal(lib.joinPrompts(['Done.', '', 'More!']), 'Done. More!');
+});
+
+const SVG = '<svg viewBox="0 0 10 20"><rect width="10" height="20"/></svg>';
+const b64 = (text) => Buffer.from(text).toString('base64');
+
+test('base64 helpers round-trip', () => {
+  const bytes = lib.b64ToBytes(b64('héllo ✓'));
+  assert.equal(lib.bytesToText(bytes), 'héllo ✓');
+  assert.equal(lib.bytesToB64(bytes), b64('héllo ✓'));
+  assert.equal(lib.bytesToText(lib.b64ToBytes(`data:text/plain;base64,${b64('x')}`)), 'x');
+  const big = new Uint8Array(100000).map((_, i) => i % 251);
+  assert.deepEqual(lib.b64ToBytes(lib.bytesToB64(big)), big);
+});
+
+test('sniffMediaType recognises formats by content', () => {
+  assert.equal(lib.sniffMediaType(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d])), 'image/png');
+  assert.equal(lib.sniffMediaType(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
+  assert.equal(lib.sniffMediaType(new TextEncoder().encode('GIF89a...')), 'image/gif');
+  assert.equal(lib.sniffMediaType(new TextEncoder().encode('RIFF\0\0\0\0WEBPVP8 ')), 'image/webp');
+  assert.equal(lib.sniffMediaType(new TextEncoder().encode(`<?xml version="1.0"?>\n${SVG}`)), 'image/svg+xml');
+  assert.equal(lib.sniffMediaType(new TextEncoder().encode('﻿  ' + SVG)), 'image/svg+xml');
+  assert.equal(lib.sniffMediaType(new TextEncoder().encode('hello world')), null);
+});
+
+test('parseImageResult trusts the bytes over the declared type', () => {
+  const result = lib.parseImageResult({
+    data: [
+      { b64_json: b64(SVG), media_type: 'image/png' },
+      { url: 'https://example.com/a.png', media_type: 'image/PNG; charset=x' },
+      {},
+    ],
+    usage: { cost: 0.04 },
+  });
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0].mediaType, 'image/svg+xml');
+  assert.equal(lib.bytesToText(result.items[0].bytes), SVG);
+  assert.deepEqual(result.items[1], { url: 'https://example.com/a.png', mediaType: 'image/png' });
+  assert.equal(result.usage.cost, 0.04);
+  assert.deepEqual(lib.parseImageResult(null), { items: [], usage: null });
+});
+
+test('describeApiError explains common failures', () => {
+  const unauthorized = lib.describeApiError(401, { error: { message: 'User not found.', code: 401 } });
+  assert.equal(unauthorized.title, 'API key not accepted');
+  assert.equal(unauthorized.message, 'User not found.');
+  assert.equal(unauthorized.retryable, false);
+
+  const budget = lib.describeApiError(402, { error: { message: 'x', metadata: { limit_source: 'openrouter_in_flight_budget' } } });
+  assert.equal(budget.retryable, true);
+
+  const limited = lib.describeApiError(429, { error: { message: 'slow down' } }, '12');
+  assert.match(limited.hint, /12s/);
+
+  const upstream = lib.describeApiError(502, { error: { message: 'Provider returned error', metadata: { raw: 'boom' } } });
+  assert.equal(upstream.message, 'Provider returned error — boom');
+  assert.equal(upstream.retryable, true);
+
+  assert.equal(lib.describeApiError(500, null).message, '');
+  assert.equal(lib.describeApiError(418, 'nope').title, 'Request failed (HTTP 418)');
+});
+
+test('createSseParser reassembles events split across chunks', () => {
+  const events = [];
+  const parser = lib.createSseParser((e) => events.push(e));
+  const stream =
+    ': OPENROUTER PROCESSING\n\n' +
+    'data: {"type":"image_generation.partial_image","partial_image_index":0,"b64_json":"AAAA"}\n\n' +
+    'data: not json\n' +
+    'data: {"type":"image_generation.completed","b64_json":"BBBB","media_type":"image/png"}\r\n\r\n' +
+    'data: [DONE]';
+  for (let i = 0; i < stream.length; i += 7) parser.push(stream.slice(i, i + 7));
+  parser.flush();
+  assert.deepEqual(events.map((e) => e.type), ['image_generation.partial_image', 'image_generation.completed']);
+  assert.equal(events[1].b64_json, 'BBBB');
+  assert.equal(parser.count, 2);
+});
+
+test('createSseParser handles a final event without a trailing newline', () => {
+  const events = [];
+  const parser = lib.createSseParser((e) => events.push(e));
+  parser.push('data: {"type":"error","error":{"message":"bad"}}');
+  assert.equal(events.length, 0);
+  parser.flush();
+  assert.equal(events[0].error.message, 'bad');
+});
+
+test('normalizeSvg adds missing namespaces and leaves good SVG alone', () => {
+  const fixed = lib.normalizeSvg(`﻿  ${SVG}\n`);
+  assert.equal(fixed, '<svg viewBox="0 0 10 20" xmlns="http://www.w3.org/2000/svg"><rect width="10" height="20"/></svg>');
+  assert.equal(lib.normalizeSvg(fixed), fixed);
+
+  const withLink = lib.normalizeSvg('<svg xmlns="http://www.w3.org/2000/svg"><use xlink:href="#a"/></svg>');
+  assert.match(withLink, /xmlns:xlink="http:\/\/www\.w3\.org\/1999\/xlink"/);
+
+  const prolog = '<?xml version="1.0" encoding="UTF-8"?>\n<!-- made by <svg> robots -->\n<!DOCTYPE svg>\n<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"/>';
+  assert.equal(lib.normalizeSvg(prolog), prolog);
+
+  assert.equal(lib.normalizeSvg('<p>not an image</p>'), null);
+  assert.equal(lib.normalizeSvg(''), null);
+  assert.equal(lib.normalizeSvg('<svg width="1"'), null);
+});
+
+test('svgDimensions reads width/height, units and viewBox', () => {
+  assert.deepEqual(lib.svgDimensions(SVG), { width: 10, height: 20, viewBox: [0, 0, 10, 20] });
+  assert.deepEqual(lib.svgDimensions('<svg width="2in" height="72pt"></svg>'), { width: 192, height: 96, viewBox: null });
+  const half = lib.svgDimensions('<svg width="100" viewBox="0 0 50 25"></svg>');
+  assert.equal(half.height, 50);
+  const percent = lib.svgDimensions('<svg width="100%" height="100%" viewBox="0,0,640,480"></svg>');
+  assert.deepEqual([percent.width, percent.height], [640, 480]);
+  assert.deepEqual(lib.svgDimensions('<svg></svg>'), { width: 300, height: 150, viewBox: null });
+  assert.equal(lib.svgDimensions('nope'), null);
+  const quoted = lib.svgDimensions(`<svg data-note='a > b' width="8" height="4"></svg>`);
+  assert.deepEqual([quoted.width, quoted.height], [8, 4]);
+});
+
+test('sizedSvg sets pixel size and keeps the drawing scalable', () => {
+  assert.equal(
+    lib.sizedSvg('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><g/></svg>', 100, 200),
+    '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="200" viewBox="0 0 10 20"><g/></svg>',
+  );
+  assert.equal(
+    lib.sizedSvg('<svg viewBox="0 0 4 4" width="100%"/>', 64, 64),
+    '<svg viewBox="0 0 4 4" width="64" height="64"/>',
+  );
+  assert.equal(lib.sizedSvg(`<svg font-family='"Inter"' viewBox="0 0 1 1"></svg>`, 2, 2), `<svg font-family='"Inter"' viewBox="0 0 1 1" width="2" height="2"></svg>`);
+});
+
+test('fitWithin and referenceSize respect limits', () => {
+  assert.deepEqual(lib.fitWithin(10, 20, 2048), { width: 1024, height: 2048 });
+  assert.deepEqual(lib.fitWithin(4000, 1000, 1000), { width: 1000, height: 250 });
+  assert.deepEqual(lib.referenceSize(4096, 2048), { width: 1536, height: 768 });
+  assert.deepEqual(lib.referenceSize(800, 600), { width: 800, height: 600 });
+  assert.deepEqual(lib.referenceSize(100, 50, { minEdge: 256 }), { width: 512, height: 256 });
+  assert.deepEqual(lib.referenceSize(2000, 2000, { maxPixels: 1000000 }), { width: 1000, height: 1000 });
+});
+
+test('formatting helpers', () => {
+  assert.equal(lib.slugify('A Fox Logo — flat, géométrique!'), 'a-fox-logo-flat-geometrique');
+  assert.equal(lib.slugify('???'), 'image');
+  assert.equal(lib.slugify('a'.repeat(60) + ' b').length, 48);
+  assert.equal(lib.extensionFor('image/svg+xml'), 'svg');
+  assert.equal(lib.formatLabel('image/jpeg'), 'JPEG');
+  assert.equal(lib.formatLabel('image/svg+xml'), 'SVG');
+  assert.equal(lib.formatCost(0.04), '$0.04');
+  assert.equal(lib.formatCost(0.0412), '$0.041');
+  assert.equal(lib.formatCost(0.0031), '$0.0031');
+  assert.equal(lib.formatCost(1.5), '$1.50');
+  assert.equal(lib.formatCost(0), '$0');
+  assert.equal(lib.formatCost(undefined), '');
+  assert.equal(lib.formatDuration(3200), '3.2s');
+  assert.equal(lib.formatDuration(42400), '42s');
+  assert.equal(lib.formatDuration(94000), '1m 34s');
+  assert.equal(lib.formatBytes(512), '512 B');
+  assert.equal(lib.formatBytes(2048), '2.0 KB');
+  assert.equal(lib.formatBytes(3 * 1024 * 1024), '3.0 MB');
+});
+
+test('topPicks returns the available recommendations in order', () => {
+  const google = lib.describeModel({ id: 'google/gemini-3-pro-image', name: 'Google: Nano Banana Pro', supported_parameters: {} });
+  const picks = lib.topPicks([raster, google, vector, bare]);
+  assert.deepEqual(picks.map((p) => p.model.id), [vector.id, google.id, raster.id]);
+  assert.match(picks[0].why, /SVG/);
+  assert.deepEqual(lib.topPicks([bare]), []);
+});
+
+test('isListedModel leaves out Anthropic entries', () => {
+  assert.equal(lib.isListedModel({ id: 'anthropic/claude-image' }), false);
+  assert.equal(lib.isListedModel({ id: 'google/gemini-3-pro-image' }), true);
+  assert.equal(lib.isListedModel({}), false);
+});

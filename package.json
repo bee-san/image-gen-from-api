@@ -1,0 +1,10 @@
+{
+  "name": "plotter",
+  "private": true,
+  "type": "module",
+  "description": "SVG-first image studio for the OpenRouter Images API. Static site, no build step.",
+  "scripts": {
+    "test": "node --test",
+    "serve": "python3 -m http.server 8080"
+  }
+}
