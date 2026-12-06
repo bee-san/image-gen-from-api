@@ -1,0 +1,1464 @@
+import {
+  API_BASE,
+  describeModel,
+  isListedModel,
+  topPicks,
+  sortModels,
+  pickDefaultModel,
+  filterModels,
+  buildImageRequest,
+  resolveFormat,
+  joinPrompts,
+  parseImageEntry,
+  parseImageResult,
+  describeApiError,
+  createSseParser,
+  sniffMediaType,
+  b64ToBytes,
+  bytesToText,
+  normalizeSvg,
+  svgDimensions,
+  sizedSvg,
+  fitWithin,
+  referenceSize,
+  slugify,
+  formatLabel,
+  formatCost,
+  formatDuration,
+  formatBytes,
+} from './lib.js';
+
+const SETTINGS_KEY = 'plotter:settings';
+const APIKEY_KEY = 'plotter:key';
+const MAX_INLINE_REFERENCE = 4 * 1024 * 1024;
+const SAMPLE_PROMPTS = [
+  'Minimal fox logo, flat geometric shapes, orange and cream',
+  'Isometric icon of a tiny greenhouse full of plants',
+  'Sticker of a smiling avocado with bold outlines',
+  'Line-art pattern of ocean waves in two shades of blue',
+];
+const FOLLOW_UPS = [
+  { value: 'edit', label: 'Edit this image' },
+  { value: 'combine', label: 'Combine prompts' },
+  { value: 'fresh', label: 'Start fresh' },
+];
+const OPTION_DEFS = [
+  { key: 'format', label: 'Format', values: (m) => (m.formats.length > 1 ? m.formats : []) },
+  { key: 'aspect_ratio', label: 'Aspect', values: (m) => m.params.aspect_ratio },
+  { key: 'resolution', label: 'Resolution', values: (m) => m.params.resolution },
+  { key: 'quality', label: 'Quality', values: (m) => m.params.quality },
+  { key: 'background', label: 'Background', values: (m) => m.params.background },
+];
+
+const state = {
+  apiKey: '',
+  remember: true,
+  keyInfo: null,
+  models: [],
+  modelsStatus: 'loading',
+  modelId: null,
+  options: { format: 'auto', aspect_ratio: '', resolution: '', quality: '', background: '', seed: '' },
+  followUp: 'edit',
+  bg: 'grid',
+  pngSize: 2048,
+  svgOnly: false,
+  view: 'preview',
+  messages: [],
+  versions: [],
+  currentId: null,
+  seq: 0,
+  attachments: [],
+  pending: null,
+  codeFor: null,
+  activeOption: 0,
+};
+
+/* ---------- small helpers ---------- */
+
+const $ = (id) => document.getElementById(id);
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+/** Create an element. Text children are always inserted as text, never as HTML. */
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value == null || value === false) continue;
+    if (key === 'class') el.className = value;
+    else if (key === 'dataset') Object.assign(el.dataset, value);
+    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else if (key in el) el[key] = value;
+    else el.setAttribute(key, value === true ? '' : value);
+  }
+  for (const child of children.flat()) {
+    if (child == null || child === false) continue;
+    el.append(child.nodeType ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+class ApiError extends Error {
+  constructor(info) {
+    super(info.message || info.title);
+    this.info = info;
+  }
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('The browser could not decode this image.'));
+    img.src = url;
+  });
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Could not read the image.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function canvasToBlob(canvas, type = 'image/png', quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not encode the image.'))), type, quality);
+  });
+}
+
+function drawToCanvas(source, width, height, matte) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (matte) {
+    ctx.fillStyle = matte;
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(source, 0, 0, width, height);
+  return canvas;
+}
+
+async function svgToCanvas(svg, width, height, matte) {
+  const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sizedSvg(svg, width, height))}`;
+  return drawToCanvas(await loadImage(url), width, height, matte);
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = h('a', { href: url, download: filename });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+let toastTimer = 0;
+function toast(text) {
+  const el = $('toast');
+  el.textContent = text;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 2600);
+}
+
+const selectedModel = () => state.models.find((m) => m.id === state.modelId) || null;
+const currentVersion = () => state.versions.find((v) => v.id === state.currentId) || null;
+const versionById = (id) => state.versions.find((v) => v.id === id) || null;
+
+/* ---------- persistence ---------- */
+
+function loadSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+    if (typeof saved.modelId === 'string') state.modelId = saved.modelId;
+    if (saved.options && typeof saved.options === 'object') {
+      for (const key of Object.keys(state.options)) {
+        if (typeof saved.options[key] === 'string') state.options[key] = saved.options[key];
+      }
+    }
+    if (FOLLOW_UPS.some((f) => f.value === saved.followUp)) state.followUp = saved.followUp;
+    if (['grid', 'light', 'dark'].includes(saved.bg)) state.bg = saved.bg;
+    if ([512, 1024, 2048, 4096].includes(saved.pngSize)) state.pngSize = saved.pngSize;
+    state.svgOnly = Boolean(saved.svgOnly);
+  } catch {
+    /* corrupt or blocked storage: start with defaults */
+  }
+  try {
+    const remembered = localStorage.getItem(APIKEY_KEY);
+    state.remember = remembered != null || sessionStorage.getItem(APIKEY_KEY) == null;
+    state.apiKey = remembered || sessionStorage.getItem(APIKEY_KEY) || '';
+  } catch {
+    /* storage blocked: the key lives in memory only */
+  }
+}
+
+function saveSettings() {
+  try {
+    const { modelId, options, followUp, bg, pngSize, svgOnly } = state;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ modelId, options, followUp, bg, pngSize, svgOnly }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function storeKey() {
+  try {
+    localStorage.removeItem(APIKEY_KEY);
+    sessionStorage.removeItem(APIKEY_KEY);
+    if (state.apiKey) (state.remember ? localStorage : sessionStorage).setItem(APIKEY_KEY, state.apiKey);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** The session (prompts and images) lives in IndexedDB so a reload does not lose paid-for work. */
+const sessionStore = {
+  db: null,
+  open() {
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open('plotter', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('kv');
+        req.onsuccess = () => resolve((this.db = req.result));
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  },
+  get(key) {
+    return new Promise((resolve) => {
+      if (!this.db) return resolve(null);
+      try {
+        const req = this.db.transaction('kv').objectStore('kv').get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  },
+  set(key, value) {
+    if (!this.db) return;
+    try {
+      this.db.transaction('kv', 'readwrite').objectStore('kv').put(value, key);
+    } catch {
+      /* quota or private mode: keep working in memory */
+    }
+  },
+};
+
+function saveSession() {
+  sessionStore.set('session', {
+    seq: state.seq,
+    currentId: state.currentId,
+    messages: state.messages.map(({ job, ...message }) => message),
+    versions: state.versions.map(({ url, ...version }) => version),
+  });
+}
+
+async function restoreSession() {
+  await sessionStore.open();
+  const saved = await sessionStore.get('session');
+  if (!saved || !Array.isArray(saved.versions) || !Array.isArray(saved.messages)) return;
+  for (const version of saved.versions) {
+    try {
+      attachUrl(version);
+      state.versions.push(version);
+    } catch {
+      /* skip anything that no longer loads */
+    }
+  }
+  const known = new Set(state.versions.map((v) => v.id));
+  state.messages = saved.messages.filter((m) => m.role !== 'result' || known.has(m.versionId));
+  state.seq = Number(saved.seq) || state.versions.length;
+  state.currentId = known.has(saved.currentId) ? saved.currentId : state.versions.at(-1)?.id || null;
+}
+
+/* ---------- versions ---------- */
+
+function attachUrl(version) {
+  if (version.kind === 'svg') {
+    // A copy with explicit pixel size, so <img> always knows the aspect ratio.
+    const size = fitWithin(version.width, version.height, 2048);
+    const sized = sizedSvg(version.svg, size.width, size.height);
+    version.url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml' }));
+  } else {
+    version.url = URL.createObjectURL(version.blob);
+  }
+}
+
+function svgParseError(svg) {
+  const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+  const error = doc.querySelector('parsererror');
+  if (error) {
+    const text = (error.textContent || 'Invalid XML').replace(/\s+/g, ' ');
+    return text.replace(/^.*?following errors:/, '').replace(/Below is a rendering.*$/, '').trim().slice(0, 200);
+  }
+  return doc.documentElement?.localName === 'svg' ? '' : 'The root element is not <svg>.';
+}
+
+function addVersion(fields) {
+  const version = { id: uid(), n: ++state.seq, createdAt: Date.now(), ...fields };
+  attachUrl(version);
+  state.versions.push(version);
+  state.currentId = version.id;
+  state.codeFor = null;
+  return version;
+}
+
+function svgVersionFields(text) {
+  const svg = normalizeSvg(text);
+  if (!svg) throw new Error('The response did not contain an <svg> document.');
+  const problem = svgParseError(svg);
+  if (problem) throw new Error(`The SVG is not well-formed: ${problem}`);
+  const dims = svgDimensions(svg);
+  return {
+    kind: 'svg',
+    mediaType: 'image/svg+xml',
+    svg,
+    width: Math.round(dims.width * 100) / 100,
+    height: Math.round(dims.height * 100) / 100,
+    bytes: new Blob([svg]).size,
+  };
+}
+
+async function rasterVersionFields(bytes, mediaType) {
+  const blob = new Blob([bytes], { type: mediaType });
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImage(url);
+    return { kind: 'raster', mediaType, blob, width: img.naturalWidth, height: img.naturalHeight, bytes: blob.size };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function selectVersion(id) {
+  if (!versionById(id) || id === state.currentId) return;
+  state.currentId = id;
+  state.codeFor = null;
+  saveSession();
+  renderAll();
+}
+
+function fileBase(version) {
+  return `${slugify(version.lineage?.[0] || version.prompt)}-v${version.n}`;
+}
+
+/* ---------- API ---------- */
+
+async function loadModels() {
+  state.modelsStatus = 'loading';
+  renderModelButton();
+  try {
+    const res = await fetch(`${API_BASE}/images/models`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    state.models = sortModels((json.data || []).filter(isListedModel).map(describeModel));
+    if (!state.models.length) throw new Error('empty list');
+    state.modelsStatus = 'ready';
+    setModel(pickDefaultModel(state.models, state.modelId).id);
+  } catch {
+    state.modelsStatus = 'error';
+    renderModelButton();
+    renderModelList();
+  }
+}
+
+async function fetchKeyInfo(key) {
+  const res = await fetch(`${API_BASE}/key`, { headers: { Authorization: `Bearer ${key}` } });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new ApiError(describeApiError(res.status, body));
+  }
+  return (await res.json()).data || {};
+}
+
+async function refreshKeyInfo() {
+  if (!state.apiKey) return;
+  const key = state.apiKey;
+  try {
+    const info = await fetchKeyInfo(key);
+    if (key === state.apiKey) state.keyInfo = info;
+  } catch {
+    /* the chip just shows less detail */
+  }
+  renderKeyChip();
+}
+
+async function readImageStream(res, onPartial) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let completed = null;
+  let failure = null;
+  let raw = '';
+  const parser = createSseParser((event) => {
+    if (event.type === 'error' || event.error) failure = event.error || {};
+    else if (event.type === 'image_generation.partial_image' && event.b64_json) onPartial(event.b64_json);
+    else if (event.type === 'image_generation.completed') completed = event;
+  });
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = decoder.decode(value, { stream: true });
+    if (parser.count === 0) raw += chunk;
+    else raw = '';
+    parser.push(chunk);
+    if (failure) {
+      reader.cancel().catch(() => {});
+      break;
+    }
+  }
+  parser.flush();
+  if (failure) {
+    throw new ApiError({
+      title: 'Generation failed',
+      message: String(failure.message || 'The provider reported an error.'),
+      hint: 'Failed generations are not billed. Retry, or pick another model.',
+      retryable: true,
+    });
+  }
+  if (completed) return { entry: parseImageEntry(completed), usage: completed.usage || null };
+  if (parser.count === 0 && raw.trim()) {
+    // Some endpoints answer a stream request with one plain JSON body.
+    const parsed = parseImageResult(JSON.parse(raw));
+    return { entry: parsed.items[0] || null, usage: parsed.usage };
+  }
+  return { entry: null, usage: null };
+}
+
+async function requestImage(body, signal, onPartial) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE}/images`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${state.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
+    throw new ApiError({
+      title: "Couldn't reach OpenRouter",
+      message: '',
+      hint: 'Check your connection, or whether a content blocker is stopping requests to openrouter.ai.',
+      retryable: true,
+    });
+  }
+  if (!res.ok) {
+    const payload = await res.json().catch(() => null);
+    throw new ApiError(describeApiError(res.status, payload, res.headers.get('Retry-After')));
+  }
+  const type = res.headers.get('Content-Type') || '';
+  if (type.includes('text/event-stream') && res.body) return readImageStream(res, onPartial);
+  const json = await res.json();
+  if (json?.error) throw new ApiError(describeApiError(res.status, json));
+  const parsed = parseImageResult(json);
+  return { entry: parsed.items[0] || null, usage: parsed.usage };
+}
+
+/* ---------- references ---------- */
+
+async function versionReference(version, limits) {
+  const size = referenceSize(version.width, version.height, limits || {});
+  if (version.kind === 'svg') {
+    return (await svgToCanvas(version.svg, size.width, size.height, '#ffffff')).toDataURL('image/png');
+  }
+  return blobReference(version.blob, version, limits);
+}
+
+async function blobReference(blob, dims, limits) {
+  const size = referenceSize(dims.width, dims.height, limits || {});
+  const untouched = size.width === dims.width && size.height === dims.height;
+  if (untouched && blob.size <= MAX_INLINE_REFERENCE && /^image\/(png|jpeg|webp)$/.test(blob.type)) {
+    return blobToDataUrl(blob);
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImage(url);
+    if (blob.type === 'image/png') return drawToCanvas(img, size.width, size.height).toDataURL('image/png');
+    return drawToCanvas(img, size.width, size.height, '#ffffff').toDataURL('image/jpeg', 0.92);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function addFiles(files) {
+  const model = selectedModel();
+  const max = model?.refs?.max ?? 0;
+  if (!max) {
+    toast(model ? `${model.name} does not take reference images.` : 'Pick a model first.');
+    return;
+  }
+  for (const file of files) {
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
+      toast('Reference images must be PNG, JPEG or WebP.');
+      continue;
+    }
+    if (state.attachments.length >= max) {
+      toast(`${model.name} takes at most ${max} reference image${max === 1 ? '' : 's'}.`);
+      break;
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await loadImage(url);
+      state.attachments.push({
+        id: uid(),
+        blob: file,
+        name: file.name || 'image',
+        url,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+      });
+    } catch {
+      URL.revokeObjectURL(url);
+      toast(`Could not read ${file.name || 'that image'}.`);
+    }
+  }
+  renderComposer();
+}
+
+function removeAttachment(id) {
+  const index = state.attachments.findIndex((a) => a.id === id);
+  if (index < 0) return;
+  URL.revokeObjectURL(state.attachments[index].url);
+  state.attachments.splice(index, 1);
+  renderComposer();
+}
+
+async function thumbnail(attachment) {
+  const size = fitWithin(attachment.width, attachment.height, 96);
+  const img = await loadImage(attachment.url);
+  return drawToCanvas(img, size.width, size.height, '#ffffff').toDataURL('image/jpeg', 0.8);
+}
+
+/* ---------- generating ---------- */
+
+/** What the next prompt will do with the image on screen. */
+function effectiveMode(model = selectedModel()) {
+  if (!currentVersion()) return 'fresh';
+  if (state.followUp === 'edit' && !(model?.refs?.max > 0)) return 'combine';
+  return state.followUp;
+}
+
+function composerProblem() {
+  const model = selectedModel();
+  if (state.modelsStatus === 'loading') return 'Loading models…';
+  if (!model) return 'Models could not be loaded.';
+  const needed = model.refs?.min || 0;
+  const have = state.attachments.length + (effectiveMode(model) === 'edit' ? 1 : 0);
+  if (needed > have) {
+    return `${model.name} needs ${needed === 1 ? 'a reference image' : `${needed} reference images`}. Attach one.`;
+  }
+  return '';
+}
+
+async function submitPrompt() {
+  if (state.pending) return;
+  const input = $('prompt');
+  const text = input.value.trim();
+  if (!text) {
+    input.focus();
+    return;
+  }
+  if (!state.apiKey) {
+    openKeyDialog('Add your OpenRouter key to generate.');
+    return;
+  }
+  if (composerProblem()) {
+    renderComposer();
+    return;
+  }
+  const mode = effectiveMode();
+  const attachments = state.attachments;
+  const thumbs = [];
+  for (const attachment of attachments) {
+    try {
+      thumbs.push(await thumbnail(attachment));
+    } catch {
+      /* the request still goes out; only the chat preview is missing */
+    }
+  }
+  const job = { text, mode, baseId: mode === 'fresh' ? null : state.currentId, attachments, modelId: state.modelId };
+  state.attachments = [];
+  input.value = '';
+  autoGrow(input);
+  state.messages.push({
+    id: uid(),
+    role: 'user',
+    text,
+    thumbs,
+    note: mode === 'edit' ? `Editing v${currentVersion().n}` : mode === 'combine' ? 'Combined with earlier prompts' : '',
+  });
+  await runJob(job);
+}
+
+async function runJob(job) {
+  const model = state.models.find((m) => m.id === job.modelId) || selectedModel();
+  const base = job.baseId ? versionById(job.baseId) : null;
+  const mode = base ? job.mode : 'fresh';
+  const lineage = mode === 'fresh' ? [job.text] : [...(base.lineage || [base.prompt]), job.text];
+  const prompt = mode === 'combine' ? joinPrompts(lineage) : job.text;
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  state.pending = { controller, startedAt, modelName: model.name, partialUrl: null };
+  state.view = 'preview';
+  renderAll();
+  scrollMessagesToEnd();
+  const ticker = setInterval(tick, 250);
+
+  try {
+    const references = [];
+    if (mode === 'edit') references.push(await versionReference(base, model.refs));
+    for (const attachment of job.attachments) references.push(await blobReference(attachment.blob, attachment, model.refs));
+    const body = buildImageRequest({ model, prompt, options: state.options, references, stream: true });
+    const { entry, usage } = await requestImage(body, controller.signal, (b64) => showPartial(b64));
+    if (!entry) throw new Error('The model finished without returning an image.');
+    if (!entry.bytes) {
+      throw new Error(`The image came back as a link instead of inline data: ${entry.url}`);
+    }
+    const fields =
+      entry.mediaType === 'image/svg+xml'
+        ? svgVersionFields(bytesToText(entry.bytes))
+        : await rasterVersionFields(entry.bytes, entry.mediaType);
+    const version = addVersion({
+      ...fields,
+      prompt,
+      lineage,
+      modelId: model.id,
+      modelName: model.name,
+      cost: typeof usage?.cost === 'number' ? usage.cost : null,
+      ms: Date.now() - startedAt,
+      source: 'model',
+    });
+    state.messages.push({ id: uid(), role: 'result', versionId: version.id });
+    for (const attachment of job.attachments) URL.revokeObjectURL(attachment.url);
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      state.messages.push({ id: uid(), role: 'note', text: 'Cancelled.' });
+    } else {
+      const info = error instanceof ApiError ? error.info : { title: 'Something went wrong', message: error.message, hint: '' };
+      state.messages.push({ id: uid(), role: 'error', ...info, text: job.text, job });
+    }
+  } finally {
+    clearInterval(ticker);
+    if (state.pending?.partialUrl) URL.revokeObjectURL(state.pending.partialUrl);
+    state.pending = null;
+    saveSession();
+    renderAll();
+    scrollMessagesToEnd();
+    refreshKeyInfo();
+  }
+}
+
+function showPartial(b64) {
+  if (!state.pending) return;
+  try {
+    const bytes = b64ToBytes(b64);
+    const url = URL.createObjectURL(new Blob([bytes], { type: sniffMediaType(bytes) || 'image/png' }));
+    if (state.pending.partialUrl) URL.revokeObjectURL(state.pending.partialUrl);
+    state.pending.partialUrl = url;
+    renderStage();
+  } catch {
+    /* a broken preview frame is not worth failing the request for */
+  }
+}
+
+function retry(message) {
+  if (state.pending) return;
+  state.messages = state.messages.filter((m) => m.id !== message.id);
+  if (message.job) {
+    runJob(message.job);
+    return;
+  }
+  // After a reload the original request is gone; hand the prompt back instead.
+  const input = $('prompt');
+  input.value = message.text || '';
+  autoGrow(input);
+  input.focus();
+  saveSession();
+  renderMessages();
+}
+
+function tick() {
+  if (!state.pending) return;
+  const text = formatDuration(Date.now() - state.pending.startedAt);
+  for (const el of document.querySelectorAll('[data-elapsed]')) el.textContent = text;
+}
+
+/* ---------- rendering: key ---------- */
+
+function renderKeyChip() {
+  const chip = $('keyButton');
+  if (!state.apiKey) {
+    chip.dataset.state = 'missing';
+    $('keyLabel').textContent = 'Add API key';
+    return;
+  }
+  chip.dataset.state = 'ok';
+  const remaining = state.keyInfo?.limit_remaining;
+  let label = `Key ··${state.apiKey.slice(-4)}`;
+  if (typeof remaining === 'number') label += ` · ${formatCost(Math.max(0, remaining))} left`;
+  $('keyLabel').textContent = label;
+}
+
+function openKeyDialog(note = '') {
+  $('keyInput').value = state.apiKey;
+  $('keyInput').type = 'password';
+  $('keyToggle').textContent = 'Show';
+  $('keyToggle').setAttribute('aria-pressed', 'false');
+  $('keyRemember').checked = state.remember;
+  $('keyForget').hidden = !state.apiKey;
+  setKeyStatus(note, '');
+  const dialog = $('keyDialog');
+  if (!dialog.open) dialog.showModal();
+  $('keyInput').focus();
+}
+
+function setKeyStatus(text, tone) {
+  const el = $('keyStatus');
+  el.textContent = text;
+  el.dataset.tone = tone || '';
+}
+
+async function saveKey() {
+  const key = $('keyInput').value.trim();
+  if (!key) {
+    setKeyStatus('Paste your OpenRouter API key.', 'error');
+    return;
+  }
+  $('keySave').disabled = true;
+  setKeyStatus('Checking with OpenRouter…', '');
+  let info = null;
+  let unverified = false;
+  try {
+    info = await fetchKeyInfo(key);
+  } catch (error) {
+    if (error instanceof ApiError && (error.info.status === 401 || error.info.status === 403)) {
+      $('keySave').disabled = false;
+      setKeyStatus("OpenRouter didn't accept this key. Check that you copied all of it.", 'error');
+      return;
+    }
+    unverified = true;
+  }
+  $('keySave').disabled = false;
+  state.apiKey = key;
+  state.remember = $('keyRemember').checked;
+  state.keyInfo = info;
+  storeKey();
+  $('keyDialog').close();
+  renderKeyChip();
+  renderComposer();
+  toast(unverified ? 'Key saved. OpenRouter could not be reached to verify it.' : 'Key saved.');
+  $('prompt').focus();
+}
+
+function forgetKey() {
+  state.apiKey = '';
+  state.keyInfo = null;
+  storeKey();
+  $('keyDialog').close();
+  renderKeyChip();
+  renderComposer();
+  toast('Key removed from this browser.');
+}
+
+/* ---------- rendering: model ---------- */
+
+function modelBadges(model, { star = true } = {}) {
+  const badges = [];
+  if (star && topPicks(state.models).some((pick) => pick.model.id === model.id)) badges.push(h('span', { class: 'badge badge-top' }, '★ Top pick'));
+  badges.push(h('span', { class: `badge ${model.svg ? 'badge-svg' : ''}` }, model.svg ? 'SVG' : 'Raster'));
+  if (model.refs?.min > 0) badges.push(h('span', { class: 'badge' }, 'Needs ref'));
+  else if (model.refs?.max > 0) badges.push(h('span', { class: 'badge' }, 'Edits'));
+  if (model.free) badges.push(h('span', { class: 'badge' }, 'Free'));
+  return badges;
+}
+
+function renderModelButton() {
+  const model = selectedModel();
+  const button = $('modelButton');
+  button.disabled = state.modelsStatus === 'loading';
+  if (state.modelsStatus === 'error') {
+    $('modelButtonName').textContent = "Couldn't load models";
+    $('modelButtonMeta').textContent = 'Click to retry';
+    $('modelButtonBadges').replaceChildren();
+    return;
+  }
+  $('modelButtonName').textContent = model ? model.name : 'Loading models…';
+  $('modelButtonMeta').textContent = model ? `${model.vendor} · ${model.id}` : '';
+  $('modelButtonBadges').replaceChildren(...(model ? modelBadges(model) : []));
+}
+
+/** Rows of the dropdown: the top picks first (when not searching), then every model. */
+function visibleModels() {
+  const query = $('modelSearch').value.trim();
+  const rows = filterModels(state.models, query, { svgOnly: state.svgOnly }).map((model) => ({
+    model,
+    group: model.svg ? 'Vector · returns SVG code' : 'Raster · returns pixels',
+  }));
+  if (query) return rows;
+  const picks = topPicks(state.models)
+    .filter((pick) => !state.svgOnly || pick.model.svg)
+    .map((pick) => ({ ...pick, group: 'Top picks · start here' }));
+  return [...picks, ...rows];
+}
+
+function renderModelList() {
+  const list = $('modelList');
+  const models = visibleModels();
+  state.activeOption = Math.min(state.activeOption, Math.max(0, models.length - 1));
+  if (!models.length) {
+    list.replaceChildren(h('p', { class: 'model-empty' }, state.models.length ? 'No models match.' : 'No models loaded.'));
+    return;
+  }
+  const rows = [];
+  let group = null;
+  models.forEach((row, index) => {
+    const { model } = row;
+    if (row.group !== group) {
+      group = row.group;
+      rows.push(h('div', { class: 'model-group', role: 'presentation' }, group));
+    }
+    rows.push(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: `model-option${index === state.activeOption ? ' is-active' : ''}${row.why ? ' is-pick' : ''}`,
+          role: 'option',
+          id: `model-option-${index}`,
+          'aria-selected': String(model.id === state.modelId),
+          title: model.description.slice(0, 300),
+          onclick: () => {
+            setModel(model.id);
+            closeModelPanel();
+          },
+        },
+        h('span', { class: 'model-option-text' }, h('span', { class: 'model-option-name' }, model.name), h('span', { class: 'model-option-id' }, row.why || model.id)),
+        h('span', { class: 'badges' }, modelBadges(model, { star: !row.why })),
+      ),
+    );
+  });
+  list.replaceChildren(...rows);
+  $('modelSearch').setAttribute('aria-activedescendant', `model-option-${state.activeOption}`);
+}
+
+function openModelPanel() {
+  if (state.modelsStatus === 'error') {
+    loadModels();
+    return;
+  }
+  $('modelPanel').hidden = false;
+  $('modelButton').setAttribute('aria-expanded', 'true');
+  $('modelSearch').value = '';
+  $('svgOnly').checked = state.svgOnly;
+  state.activeOption = Math.max(0, visibleModels().findIndex((row) => row.model.id === state.modelId));
+  renderModelList();
+  $('modelSearch').focus();
+  $('modelList').querySelector('.is-active')?.scrollIntoView({ block: 'center' });
+}
+
+function closeModelPanel() {
+  if ($('modelPanel').hidden) return;
+  $('modelPanel').hidden = true;
+  $('modelButton').setAttribute('aria-expanded', 'false');
+}
+
+function setModel(id) {
+  state.modelId = id;
+  const model = selectedModel();
+  if (model) {
+    // Drop option values the new model does not offer.
+    if (state.options.format !== 'auto' && !model.formats.includes(state.options.format)) state.options.format = 'auto';
+    for (const key of ['aspect_ratio', 'resolution', 'quality', 'background']) {
+      if (!model.params[key].includes(state.options[key])) state.options[key] = '';
+    }
+    const max = model.refs?.max ?? 0;
+    for (const extra of state.attachments.splice(max)) URL.revokeObjectURL(extra.url);
+  }
+  saveSettings();
+  renderModelButton();
+  renderOptions();
+  renderComposer();
+}
+
+function renderOptions() {
+  const model = selectedModel();
+  const box = $('options');
+  if (!model) {
+    box.replaceChildren();
+    return;
+  }
+  const controls = [];
+  for (const def of OPTION_DEFS) {
+    const values = def.values(model);
+    if (!values.length) continue;
+    const fallback = def.key === 'format' ? 'auto' : '';
+    const autoLabel = def.key === 'format' ? `Auto (${(resolveFormat(model) || '').toUpperCase()})` : 'Default';
+    const select = h(
+      'select',
+      {
+        onchange: (event) => {
+          state.options[def.key] = event.target.value;
+          saveSettings();
+        },
+      },
+      h('option', { value: fallback }, autoLabel),
+      values.map((value) => h('option', { value }, def.key === 'format' ? value.toUpperCase() : value)),
+    );
+    select.value = state.options[def.key] || fallback;
+    controls.push(h('label', { class: 'option' }, h('span', {}, def.label), select));
+  }
+  if (model.params.seed) {
+    controls.push(
+      h(
+        'label',
+        { class: 'option' },
+        h('span', {}, 'Seed'),
+        h('input', {
+          type: 'text',
+          inputMode: 'numeric',
+          placeholder: 'Random',
+          maxLength: 10,
+          value: state.options.seed,
+          oninput: (event) => {
+            state.options.seed = event.target.value.replace(/\D/g, '');
+            event.target.value = state.options.seed;
+            saveSettings();
+          },
+        }),
+      ),
+    );
+  }
+  box.replaceChildren(...controls);
+}
+
+/* ---------- rendering: chat ---------- */
+
+function versionMeta(version) {
+  const parts = [formatLabel(version.mediaType), `${Math.round(version.width)} × ${Math.round(version.height)}`];
+  if (version.source === 'manual') parts.push('edited by hand');
+  else parts.push(version.modelName);
+  if (version.ms) parts.push(formatDuration(version.ms));
+  if (typeof version.cost === 'number') parts.push(formatCost(version.cost));
+  return parts.join(' · ');
+}
+
+function renderMessage(message) {
+  if (message.role === 'user') {
+    return h(
+      'div',
+      { class: 'msg msg-user' },
+      message.thumbs?.length ? h('div', { class: 'msg-thumbs' }, message.thumbs.map((src) => h('img', { src, alt: 'Reference image' }))) : null,
+      h('p', { class: 'msg-text' }, message.text),
+      message.note ? h('p', { class: 'msg-note' }, message.note) : null,
+    );
+  }
+  if (message.role === 'result') {
+    const version = versionById(message.versionId);
+    if (!version) return null;
+    return h(
+      'button',
+      {
+        type: 'button',
+        class: `msg msg-result${version.id === state.currentId ? ' is-current' : ''}`,
+        title: 'Show this version',
+        onclick: () => selectVersion(version.id),
+      },
+      h('img', { class: 'msg-result-thumb', src: version.url, alt: '' }),
+      h('span', { class: 'msg-result-text' }, h('span', { class: 'msg-result-title' }, `Version ${version.n}`), h('span', { class: 'msg-result-meta' }, versionMeta(version))),
+    );
+  }
+  if (message.role === 'error') {
+    return h(
+      'div',
+      { class: 'msg msg-error', role: 'alert' },
+      h('p', { class: 'msg-error-title' }, message.title),
+      message.message ? h('p', { class: 'msg-error-body' }, message.message) : null,
+      message.hint ? h('p', { class: 'msg-error-hint' }, message.hint) : null,
+      h('button', { type: 'button', class: 'btn', onclick: () => retry(message) }, message.job ? 'Retry' : 'Edit prompt'),
+    );
+  }
+  return h('p', { class: 'msg msg-note-line' }, message.text);
+}
+
+function renderMessages() {
+  const box = $('messages');
+  const rows = state.messages.map(renderMessage);
+  if (state.pending) {
+    rows.push(
+      h(
+        'div',
+        { class: 'msg msg-pending' },
+        h('span', { class: 'pulse', 'aria-hidden': 'true' }),
+        h('span', { class: 'msg-pending-text' }, `Generating with ${state.pending.modelName} · `, h('span', { dataset: { elapsed: '' } }, formatDuration(Date.now() - state.pending.startedAt))),
+        h('button', { type: 'button', class: 'btn btn-quiet', onclick: () => state.pending?.controller.abort() }, 'Cancel'),
+      ),
+    );
+  }
+  if (!rows.length) {
+    rows.push(h('p', { class: 'messages-empty' }, 'Your prompts and each generated version appear here. Follow-up messages refine the image on the right.'));
+  }
+  box.replaceChildren(...rows);
+}
+
+function scrollMessagesToEnd() {
+  const box = $('messages');
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderComposer() {
+  const model = selectedModel();
+  const version = currentVersion();
+  const mode = effectiveMode(model);
+
+  const followUp = $('followUp');
+  followUp.hidden = !version;
+  if (version) {
+    const canEdit = model?.refs?.max > 0;
+    const hints = {
+      edit: `Sends version ${version.n} to the model as a reference, with your prompt as the instruction.`,
+      combine: 'Generates again from every prompt in this thread joined into one.',
+      fresh: 'Ignores the current image and starts a new thread.',
+    };
+    followUp.replaceChildren(
+      h(
+        'div',
+        { class: 'segmented', role: 'radiogroup', 'aria-label': 'What the next prompt does' },
+        FOLLOW_UPS.map((item) =>
+          h(
+            'button',
+            {
+              type: 'button',
+              role: 'radio',
+              'aria-checked': String(mode === item.value),
+              disabled: item.value === 'edit' && !canEdit,
+              title: item.value === 'edit' && !canEdit ? `${model?.name || 'This model'} does not take reference images` : null,
+              onclick: () => {
+                state.followUp = item.value;
+                saveSettings();
+                renderComposer();
+              },
+            },
+            item.label,
+          ),
+        ),
+      ),
+      h('p', { class: 'followup-hint' }, hints[mode]),
+    );
+  }
+
+  const attachments = $('attachments');
+  attachments.hidden = !state.attachments.length;
+  attachments.replaceChildren(
+    ...state.attachments.map((attachment) =>
+      h(
+        'div',
+        { class: 'attachment' },
+        h('img', { src: attachment.url, alt: attachment.name }),
+        h('button', { type: 'button', class: 'attachment-remove', 'aria-label': `Remove ${attachment.name}`, onclick: () => removeAttachment(attachment.id) }, '×'),
+      ),
+    ),
+  );
+
+  $('attach').hidden = !(model?.refs?.max > 0);
+  $('prompt').placeholder = version && mode !== 'fresh' ? 'Describe what to change…' : 'Describe the image you want…';
+
+  const hint = $('composerHint');
+  const problem = composerProblem();
+  hint.dataset.tone = '';
+  if (!state.apiKey) {
+    hint.replaceChildren(h('button', { type: 'button', class: 'link', onclick: () => openKeyDialog() }, 'Add your API key'), ' to generate');
+  } else if (problem) {
+    hint.textContent = problem;
+    hint.dataset.tone = model ? 'error' : '';
+  } else {
+    hint.textContent = 'Enter to send · Shift+Enter for a new line';
+  }
+  $('send').disabled = Boolean(state.pending) || !model;
+  $('send').textContent = state.pending ? 'Generating…' : version && mode !== 'fresh' ? 'Refine' : 'Generate';
+}
+
+function autoGrow(textarea) {
+  textarea.style.height = 'auto';
+  textarea.style.height = `${Math.min(textarea.scrollHeight + 2, 220)}px`;
+}
+
+/* ---------- rendering: canvas ---------- */
+
+function emptyStage() {
+  const steps = [
+    ['1', state.apiKey ? 'API key added' : 'Add your OpenRouter API key', !state.apiKey ? () => openKeyDialog() : null],
+    ['2', 'Pick a model. The three top picks lead the list, and SVG ones return vector code', null],
+    ['3', 'Describe an image, then refine it with follow-ups', null],
+  ];
+  return h(
+    'div',
+    { class: 'stage-empty' },
+    h('h1', {}, 'Describe it. Get an SVG.'),
+    h(
+      'ol',
+      { class: 'steps' },
+      steps.map(([n, text, action]) =>
+        h('li', {}, h('span', { class: 'step-n', 'aria-hidden': 'true' }, n), action ? h('button', { type: 'button', class: 'link', onclick: action }, text) : h('span', {}, text)),
+      ),
+    ),
+    h('p', { class: 'label' }, 'Try one'),
+    h(
+      'div',
+      { class: 'samples' },
+      SAMPLE_PROMPTS.map((sample) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'sample',
+            onclick: () => {
+              const input = $('prompt');
+              input.value = sample;
+              autoGrow(input);
+              input.focus();
+            },
+          },
+          sample,
+        ),
+      ),
+    ),
+  );
+}
+
+function renderStage() {
+  const stage = $('stage');
+  const version = currentVersion();
+  stage.dataset.bg = state.bg;
+  stage.classList.toggle('is-busy', Boolean(state.pending));
+  const children = [];
+  const src = state.pending?.partialUrl || version?.url;
+  if (src) {
+    children.push(h('div', { class: 'stage-inner' }, h('img', { class: 'art', src, alt: version?.prompt || 'Preview of the image being generated' })));
+  } else if (!state.pending) {
+    children.push(emptyStage());
+  }
+  if (state.pending) {
+    children.push(
+      h('div', { class: 'scanline', 'aria-hidden': 'true' }),
+      h('div', { class: 'stage-status' }, h('span', { class: 'pulse', 'aria-hidden': 'true' }), 'Generating · ', h('span', { dataset: { elapsed: '' } }, formatDuration(Date.now() - state.pending.startedAt))),
+    );
+  }
+  stage.replaceChildren(...children);
+}
+
+function renderCode() {
+  const version = currentVersion();
+  const text = $('codeText');
+  const empty = $('codeEmpty');
+  const isSvg = version?.kind === 'svg';
+  text.hidden = !isSvg;
+  empty.hidden = isSvg;
+  if (!isSvg) {
+    empty.textContent = version
+      ? `Version ${version.n} is a ${formatLabel(version.mediaType)} image, so there is no code to show. Models marked SVG return vector code you can read, edit and download.`
+      : 'SVG code appears here once you generate with a model marked SVG.';
+    $('codeInfo').textContent = '';
+    $('codeError').textContent = '';
+    $('codeApply').disabled = true;
+    $('codeRevert').disabled = true;
+    state.codeFor = null;
+    return;
+  }
+  if (state.codeFor !== version.id) {
+    text.value = version.svg;
+    state.codeFor = version.id;
+    $('codeError').textContent = '';
+  }
+  updateCodeBar();
+}
+
+function updateCodeBar() {
+  const version = currentVersion();
+  if (version?.kind !== 'svg') return;
+  const dirty = $('codeText').value !== version.svg;
+  $('codeApply').disabled = !dirty;
+  $('codeRevert').disabled = !dirty;
+  $('codeInfo').textContent = `${formatBytes(new Blob([$('codeText').value]).size)}${dirty ? ' · edited' : ''}`;
+}
+
+function applyCode() {
+  const base = currentVersion();
+  if (base?.kind !== 'svg') return;
+  let fields;
+  try {
+    fields = svgVersionFields($('codeText').value);
+  } catch (error) {
+    $('codeError').textContent = error.message;
+    return;
+  }
+  const version = addVersion({ ...fields, prompt: base.prompt, lineage: base.lineage, modelId: base.modelId, modelName: base.modelName, cost: null, ms: 0, source: 'manual' });
+  state.messages.push({ id: uid(), role: 'result', versionId: version.id });
+  saveSession();
+  renderAll();
+  scrollMessagesToEnd();
+  toast(`Saved your edit as version ${version.n}.`);
+}
+
+function renderVersions() {
+  const strip = $('versions');
+  strip.hidden = !state.versions.length;
+  const version = currentVersion();
+  strip.replaceChildren(
+    h('p', { class: 'versions-caption' }, version ? `v${version.n} · ${versionMeta(version)} · ${formatBytes(version.bytes)}` : ''),
+    h(
+      'div',
+      { class: 'versions-row', role: 'listbox', 'aria-label': 'Versions' },
+      state.versions.map((item) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'version',
+            role: 'option',
+            'aria-selected': String(item.id === state.currentId),
+            title: `Version ${item.n}: ${item.prompt}`.slice(0, 200),
+            onclick: () => selectVersion(item.id),
+          },
+          h('img', { src: item.url, alt: '' }),
+          h('span', { class: 'version-n' }, `v${item.n}`),
+        ),
+      ),
+    ),
+  );
+  strip.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function renderCanvasBar() {
+  const version = currentVersion();
+  const isSvg = version?.kind === 'svg';
+  const showCode = state.view === 'code';
+  $('tabPreview').setAttribute('aria-selected', String(!showCode));
+  $('tabCode').setAttribute('aria-selected', String(showCode));
+  $('stage').hidden = showCode;
+  $('codeView').hidden = !showCode;
+  $('swatches').hidden = showCode;
+  for (const swatch of document.querySelectorAll('.swatch')) {
+    swatch.setAttribute('aria-pressed', String(swatch.dataset.bg === state.bg));
+  }
+  $('copyCode').disabled = !isSvg;
+  $('downloadSvg').disabled = !isSvg;
+  $('downloadPng').disabled = !version;
+  $('pngSize').disabled = !isSvg;
+  $('pngSize').value = String(state.pngSize);
+  const noCode = version && !isSvg ? 'This version is a raster image. Pick a model marked SVG for code.' : '';
+  $('copyCode').title = noCode;
+  $('downloadSvg').title = noCode;
+  $('pngSize').title = version && !isSvg ? 'Raster images download at their original size.' : '';
+  $('newSession').hidden = !state.messages.length && !state.versions.length;
+}
+
+function renderAll() {
+  renderKeyChip();
+  renderModelButton();
+  renderMessages();
+  renderComposer();
+  renderCanvasBar();
+  renderStage();
+  if (state.view === 'code') renderCode();
+  renderVersions();
+}
+
+/* ---------- downloads ---------- */
+
+async function downloadPng() {
+  const version = currentVersion();
+  if (!version) return;
+  try {
+    let blob;
+    if (version.kind === 'svg') {
+      const size = fitWithin(version.width, version.height, state.pngSize);
+      blob = await canvasToBlob(await svgToCanvas(version.svg, size.width, size.height));
+    } else if (version.mediaType === 'image/png') {
+      blob = version.blob;
+    } else {
+      const img = await loadImage(version.url);
+      blob = await canvasToBlob(drawToCanvas(img, img.naturalWidth, img.naturalHeight));
+    }
+    saveBlob(blob, `${fileBase(version)}.png`);
+  } catch (error) {
+    toast(`PNG export failed: ${error.message}`);
+  }
+}
+
+function downloadSvg() {
+  const version = currentVersion();
+  if (version?.kind !== 'svg') return;
+  saveBlob(new Blob([version.svg], { type: 'image/svg+xml' }), `${fileBase(version)}.svg`);
+}
+
+async function copyCode() {
+  const version = currentVersion();
+  if (version?.kind !== 'svg') return;
+  try {
+    await navigator.clipboard.writeText(version.svg);
+    toast('SVG code copied.');
+  } catch {
+    toast('Copying was blocked. Open the Code tab and copy from there.');
+  }
+}
+
+function newSession() {
+  if (state.pending) return;
+  if (state.versions.length && !confirm('Start a new session? This clears the prompts and images stored in this browser.')) return;
+  for (const version of state.versions) URL.revokeObjectURL(version.url);
+  for (const attachment of state.attachments) URL.revokeObjectURL(attachment.url);
+  Object.assign(state, { messages: [], versions: [], attachments: [], currentId: null, seq: 0, codeFor: null, view: 'preview' });
+  saveSession();
+  renderAll();
+  $('prompt').focus();
+}
+
+/* ---------- events ---------- */
+
+function bindEvents() {
+  $('keyButton').addEventListener('click', () => openKeyDialog());
+  $('keyCancel').addEventListener('click', () => $('keyDialog').close());
+  $('keyForget').addEventListener('click', forgetKey);
+  $('keyToggle').addEventListener('click', () => {
+    const reveal = $('keyInput').type === 'password';
+    $('keyInput').type = reveal ? 'text' : 'password';
+    $('keyToggle').textContent = reveal ? 'Hide' : 'Show';
+    $('keyToggle').setAttribute('aria-pressed', String(reveal));
+  });
+  $('keyForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    saveKey();
+  });
+  $('newSession').addEventListener('click', newSession);
+
+  $('modelButton').addEventListener('click', () => ($('modelPanel').hidden ? openModelPanel() : closeModelPanel()));
+  $('modelSearch').addEventListener('input', () => {
+    state.activeOption = 0;
+    renderModelList();
+  });
+  $('svgOnly').addEventListener('change', (event) => {
+    state.svgOnly = event.target.checked;
+    state.activeOption = 0;
+    saveSettings();
+    renderModelList();
+  });
+  $('modelSearch').addEventListener('keydown', (event) => {
+    const models = visibleModels();
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!models.length) return;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      state.activeOption = (state.activeOption + step + models.length) % models.length;
+      renderModelList();
+      $('modelList').querySelector('.is-active')?.scrollIntoView({ block: 'nearest' });
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      const model = models[state.activeOption]?.model;
+      if (model) {
+        setModel(model.id);
+        closeModelPanel();
+        $('modelButton').focus();
+      }
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('modelPanel').hidden) {
+      closeModelPanel();
+      $('modelButton').focus();
+    }
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!$('modelPanel').hidden && !event.target.closest('.model-field')) closeModelPanel();
+  });
+
+  const prompt = $('prompt');
+  $('composer').addEventListener('submit', (event) => {
+    event.preventDefault();
+    submitPrompt();
+  });
+  prompt.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      submitPrompt();
+    }
+  });
+  prompt.addEventListener('input', () => autoGrow(prompt));
+  prompt.addEventListener('paste', (event) => {
+    const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) {
+      event.preventDefault();
+      addFiles(files);
+    }
+  });
+  $('attach').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', (event) => {
+    addFiles([...event.target.files]);
+    event.target.value = '';
+  });
+  const chat = $('chat');
+  chat.addEventListener('dragover', (event) => {
+    if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault();
+  });
+  chat.addEventListener('drop', (event) => {
+    const files = [...(event.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
+    if (files.length) {
+      event.preventDefault();
+      addFiles(files);
+    }
+  });
+
+  $('tabPreview').addEventListener('click', () => {
+    state.view = 'preview';
+    renderCanvasBar();
+  });
+  $('tabCode').addEventListener('click', () => {
+    state.view = 'code';
+    renderCanvasBar();
+    renderCode();
+  });
+  for (const swatch of document.querySelectorAll('.swatch')) {
+    swatch.addEventListener('click', () => {
+      state.bg = swatch.dataset.bg;
+      saveSettings();
+      renderCanvasBar();
+      renderStage();
+    });
+  }
+  $('pngSize').addEventListener('change', (event) => {
+    state.pngSize = Number(event.target.value);
+    saveSettings();
+  });
+  $('downloadPng').addEventListener('click', downloadPng);
+  $('downloadSvg').addEventListener('click', downloadSvg);
+  $('copyCode').addEventListener('click', copyCode);
+  $('codeText').addEventListener('input', () => {
+    $('codeError').textContent = '';
+    updateCodeBar();
+  });
+  $('codeApply').addEventListener('click', applyCode);
+  $('codeRevert').addEventListener('click', () => {
+    state.codeFor = null;
+    renderCode();
+  });
+}
+
+async function init() {
+  loadSettings();
+  bindEvents();
+  renderAll();
+  renderOptions();
+  await restoreSession();
+  renderAll();
+  scrollMessagesToEnd();
+  loadModels();
+  refreshKeyInfo();
+}
+
+init();
